@@ -1,0 +1,60 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: pulse-msg-center
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    # docker-compose 默认映射 3307（避免与宿主机本地 3306 冲突）；若改用本地 MySQL 请改为 3306
+    url: jdbc:mysql://127.0.0.1:3307/pulse_msg?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai
+    username: root
+    password: ${MYSQL_PASSWORD:root}
+  data:
+    redis:
+      host: 127.0.0.1
+      port: 6379
+      timeout: 3000ms
+      lettuce:
+        pool:
+          max-active: 32
+          max-idle: 16
+          min-idle: 4
+  # 真实邮件渠道（Day 12 配置 QQ/163 SMTP 授权码时通过环境变量注入，勿提交明文密码到 Git）
+  mail:
+    host: ${MAIL_HOST:smtp.qq.com}
+    port: ${MAIL_PORT:465}
+    username: ${MAIL_USERNAME:}
+    password: ${MAIL_PASSWORD:}
+    properties:
+      mail.smtp.auth: true
+      mail.smtp.ssl.enable: true
+
+rocketmq:
+  name-server: 127.0.0.1:9876
+  producer:
+    group: pulse-msg-producer-group
+    send-message-timeout: 3000
+    retry-times-when-send-failed: 2
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    db-config:
+      id-type: auto
+
+pulse:
+  mq:
+    topic-high: TOPIC_MSG_HIGH
+    topic-normal: TOPIC_MSG_NORMAL
+  webhook:
+    # 钉钉 / 飞书群机器人 Webhook 地址（Day 12 配置，用环境变量传入）
+    default-url: ${PULSE_WEBHOOK_URL:}
+  mock-sms:
+    base-url: http://127.0.0.1:8080/mock/sms/send
+
+knife4j:
+  enable: true
+  setting:
+    language: zh_cn

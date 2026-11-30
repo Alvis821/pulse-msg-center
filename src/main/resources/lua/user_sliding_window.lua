@@ -1,0 +1,14 @@
+-- TODO (Day 5 手敲实现): 基于 Redis ZSet 的用户防骚扰滑动窗口频控脚本
+--
+-- KEYS[1]: 频控 Key，例如 "pulse:rl:user:{templateCode}:{receiver}"
+-- ARGV[1]: 当前时间戳（毫秒 nowMs）
+-- ARGV[2]: 滑动窗口大小（毫秒 windowMs，例如 60000）
+-- ARGV[3]: 窗口内允许最大发送次数（maxCount，例如 1）
+-- ARGV[4]: 本次请求的唯一成员标识（member，如 bizMsgId，防止同一毫秒时间戳被 ZADD 覆盖！）
+--
+-- 期望实现步骤：
+-- 1. ZREMRANGEBYSCORE 清理窗口外过期记录 [0, nowMs - windowMs]
+-- 2. ZCARD 统计窗口内当前已发送次数
+-- 3. 若 current >= maxCount，直接返回 0（触发频控拦截）
+-- 4. 否则 ZADD 写入 (nowMs, member)，并 PEXPIRE 设置键过期时间，返回 1（放行）
+return 1

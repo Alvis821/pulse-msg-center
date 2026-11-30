@@ -1,0 +1,14 @@
+-- TODO (Day 11 手敲实现): 下游渠道 QPS 令牌桶限流脚本（保护三方短信网关不被打爆）
+--
+-- KEYS[1]: 令牌桶 Hash Key，例如 "pulse:rl:channel:SMS"
+-- ARGV[1]: 桶容量（capacity，最大突发令牌数）
+-- ARGV[2]: 令牌补充速率（ratePerSec，每秒生成令牌数）
+-- ARGV[3]: 当前时间戳（毫秒 nowMs）
+-- ARGV[4]: 本次申请令牌数（requested，默认 1）
+--
+-- 期望实现步骤：
+-- 1. 从 Hash 读取上次剩余令牌 tokens 和上次更新时间 lastRefillMs（首次初始化为 capacity）
+-- 2. 按时间差补充令牌：tokens = min(capacity, tokens + (nowMs - lastRefillMs) / 1000.0 * ratePerSec)
+-- 3. 若 tokens < requested，返回 0（触发限流，消费者抛异常走 RocketMQ 延迟重试）
+-- 4. 否则扣减 tokens，更新 Hash 并设置过期时间，返回 1（放行）
+return 1
