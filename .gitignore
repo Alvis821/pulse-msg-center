@@ -22,3 +22,7 @@ logs/
 # Local secrets (never commit real SMTP password or Webhook token)
 application-local.yml
 .env
+
+# Local AI workspace memory & study plan (keep public GitHub repo clean)
+AGENTS.md
+docs/STUDY_PLAN.md
