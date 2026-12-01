@@ -41,6 +41,7 @@ services:
   rmqbroker:
     image: apache/rocketmq:5.1.4
     container_name: pulse-rmq-broker
+    user: root
     restart: unless-stopped
     depends_on:
       - rmqnamesrv
