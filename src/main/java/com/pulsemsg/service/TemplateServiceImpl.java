@@ -6,6 +6,7 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.pulsemsg.cache.TemplateCacheService;
 import com.pulsemsg.common.BizException;
 import com.pulsemsg.dto.TemplateCreateReq;
 import com.pulsemsg.dto.TemplateUpdateReq;
@@ -23,6 +24,8 @@ public class TemplateServiceImpl implements TemplateService {
     private final MsgTemplateMapper msgTemplateMapper;
 
     private final ObjectMapper objectMapper;
+
+    private final TemplateCacheService templateCacheService;
 
     /**
      * 创建消息模板。
@@ -59,18 +62,19 @@ public class TemplateServiceImpl implements TemplateService {
         // 3. 落库（若 templateCode 重复，MySQL 唯一索引抛 DuplicateKeyException，全局异常会转 409）
         msgTemplateMapper.insert(entity);
 
-        // 4. 回查一次，把数据库自动填充的 createdAt / updatedAt 带回来
+        // 4. 清除可能提前种下的空值防穿透缓存（防止刚创建完短时间内仍读到 404）
+        templateCacheService.evict(entity.getTemplateCode());
+
+        // 5. 回查一次，把数据库自动填充的 createdAt / updatedAt 带回来
         return msgTemplateMapper.selectById(entity.getId());
     }
 
     /**
-     * 根据模板编码查询消息模板。
+     * 根据模板编码查询消息模板（走 Caffeine L1 + Redis L2 多级缓存）。
      *
-     * <p>根据唯一模板编码 templateCode 查询数据库中的模板记录，
-     * 用于消息发送、模板更新等业务场景。
-     *
-     * <p>若不存在对应模板，则抛出资源不存在异常，由全局异常处理器
-     * 统一转换为 HTTP 404 响应。
+     * <p>主要处理流程：
+     * 1. 委托 TemplateCacheService 按 L1 -> L2 -> 分布式互斥锁回源 MySQL 顺序查询；
+     * 2. 模板不存在时由缓存层写入空值哨兵并抛出 404 业务异常。
      *
      * @param templateCode 消息模板唯一编码
      * @return 查询到的消息模板实体
@@ -78,14 +82,7 @@ public class TemplateServiceImpl implements TemplateService {
      */
     @Override
     public MsgTemplate getByCode(String templateCode){
-        // 1. 走唯一索引 uk_template_code 精确查询（Day 3 会在此方法外层套 Caffeine+Redis 二级缓存）
-        MsgTemplate msg = msgTemplateMapper.selectOne(
-                new LambdaQueryWrapper<MsgTemplate>()
-                        .eq(MsgTemplate::getTemplateCode, templateCode)
-        );
-        // 2. 查不到抛 404 业务异常，由 GlobalExceptionHandler 统一包装返回
-        if (msg == null) throw new BizException(404, "模板不存在: " + templateCode);
-        return msg;
+        return templateCacheService.getByCode(templateCode);
     }
 
     /**
@@ -146,8 +143,14 @@ public class TemplateServiceImpl implements TemplateService {
      */
     @Override
     public MsgTemplate updateByCode(String templateCode, TemplateUpdateReq req){
-        // 1. 查原记录（复用你自己写的 getByCode，不存在自动抛 404）
-        MsgTemplate old = getByCode(templateCode);
+        // 1. 写操作直接回源 DB 查原记录（避免读取到可能短暂陈旧的缓存版本号）
+        MsgTemplate old = msgTemplateMapper.selectOne(
+                new LambdaQueryWrapper<MsgTemplate>()
+                        .eq(MsgTemplate::getTemplateCode, templateCode)
+        );
+        if (old == null) {
+            throw new BizException(404, "模板不存在: " + templateCode);
+        }
         validRateLimitRule(req.getRateLimitRule());
 
         // 2. 构造局部更新 + 乐观锁条件（WHERE id = ? AND version = ?）
@@ -168,7 +171,9 @@ public class TemplateServiceImpl implements TemplateService {
         if (rows == 0) {
             throw new BizException(409, "模板被并发修改，请重试");
         }
-        return getByCode(templateCode);
+        // 4. Cache-Aside：先更 DB 再删缓存，直接查 DB 返回最新值（缓存由下次读请求懒加载重建）
+        templateCacheService.evict(templateCode);
+        return msgTemplateMapper.selectById(old.getId());
     }
 
     /**
@@ -177,8 +182,8 @@ public class TemplateServiceImpl implements TemplateService {
      * <p>首先根据 templateCode 定位待删除的模板记录，
      * 若模板不存在，则抛出资源不存在异常。
      *
-     * <p>找到对应记录后执行删除操作，删除成功后不再允许
-     * 通过该模板编码查询到此模板。
+     * <p>找到对应记录后执行删除操作，并失效多级缓存，
+     * 删除成功后不再允许通过该模板编码查询到此模板。
      *
      * @param templateCode 待删除模板的唯一编码
      * @throws BizException 模板不存在时抛出 404 业务异常
@@ -192,6 +197,8 @@ public class TemplateServiceImpl implements TemplateService {
         );
         // 2. 受影响行数为 0 说明模板不存在，抛 404 交由全局异常处理
         if (rows == 0) throw new BizException(404, "模板不存在: " + templateCode);
+        // 3. Cache-Aside：先删 DB 再删多级缓存
+        templateCacheService.evict(templateCode);
     }
 
     /**

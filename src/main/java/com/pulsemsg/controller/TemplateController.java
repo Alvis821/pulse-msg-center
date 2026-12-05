@@ -1,6 +1,7 @@
 package com.pulsemsg.controller;
 
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.pulsemsg.cache.TemplateCacheService;
 import com.pulsemsg.common.Result;
 import com.pulsemsg.dto.TemplateCreateReq;
 import com.pulsemsg.dto.TemplateUpdateReq;
@@ -20,6 +21,8 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.Map;
+
 /**
  * 消息模板管理接口（/api/templates）。
  *
@@ -33,6 +36,7 @@ import org.springframework.web.bind.annotation.RestController;
 public class TemplateController {
 
     private final TemplateService templateService;
+    private final TemplateCacheService templateCacheService;
 
     /**
      * 创建消息模板（POST /api/templates）。
@@ -130,5 +134,20 @@ public class TemplateController {
     public Result<Void> deleteByCode(@PathVariable String code) {
         templateService.deleteByCode(code);
         return Result.ok();
+    }
+
+    /**
+     * 查询模板本地 L1（Caffeine）缓存命中统计（GET /api/templates/cache/stats）。
+     *
+     * <p>主要处理流程：
+     * 1. 调用 templateCacheService.getLocalCacheStats() 获取命中次数、未命中次数、命中率与条目数；
+     * 2. 用 Result.ok(...) 包装返回。
+     *
+     * @return Caffeine 本地缓存运行指标
+     */
+    @GetMapping("/cache/stats")
+    @Operation(summary = "查询本地缓存命中统计")
+    public Result<Map<String, Object>> cacheStats() {
+        return Result.ok(templateCacheService.getLocalCacheStats());
     }
 }

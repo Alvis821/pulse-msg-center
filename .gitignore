@@ -26,3 +26,4 @@ application-local.yml
 # Local AI workspace memory & study plan (keep public GitHub repo clean)
 AGENTS.md
 docs/STUDY_PLAN.md
+docs/DEV_LOG.md
