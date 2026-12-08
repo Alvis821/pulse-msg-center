@@ -1,8 +1,14 @@
 package com.pulsemsg.chain;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pulsemsg.entity.MsgTemplate;
+import com.pulsemsg.ratelimit.RateLimitRule;
+import com.pulsemsg.ratelimit.RedisLuaRateLimiter;
+import com.pulsemsg.ratelimit.UserRateLimitResult;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
 
 import java.util.List;
@@ -10,15 +16,19 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.when;
 
 /**
- * Day 4 前置责任链单元测试（基于真实 Spring IoC 容器验证 @Order 排序与全链路短路）。
+ * Day 4/5 前置责任链单元测试（基于真实 Spring IoC 容器验证 @Order 排序、全链路短路与 429 频控拦截）。
  */
 @SpringJUnitConfig(classes = {
         FilterChainExecutor.class,
         ParamRenderFilter.class,
         BlacklistFilter.class,
-        UserRateLimitFilter.class
+        UserRateLimitFilter.class,
+        ObjectMapper.class
 })
 class FilterChainTest {
 
@@ -27,6 +37,15 @@ class FilterChainTest {
 
     @Autowired
     private BlacklistFilter blacklistFilter;
+
+    @MockBean
+    private RedisLuaRateLimiter redisLuaRateLimiter;
+
+    @BeforeEach
+    void setUp() {
+        when(redisLuaRateLimiter.tryAcquireUserQuota(anyString(), anyString(), any(RateLimitRule.class)))
+                .thenReturn(UserRateLimitResult.ALLOWED);
+    }
 
     private MsgTemplate buildSmsTemplate(Integer status) {
         MsgTemplate tpl = new MsgTemplate();
@@ -73,7 +92,6 @@ class FilterChainTest {
         assertEquals(400, disabledCtx.getBlockCode());
         assertEquals("ParamRenderFilter", disabledCtx.getBlockedBy());
 
-        // status 为 null 时不能抛 NPE，应正常拦截 400
         FilterContext nullStatusCtx = FilterContext.builder()
                 .template(buildSmsTemplate(null))
                 .receiver("13912345678")
@@ -85,7 +103,6 @@ class FilterChainTest {
 
     @Test
     void shouldValidateReceiverFormatByChannel() {
-        // 1. 短信手机号格式非法
         FilterContext badPhone = FilterContext.builder()
                 .template(buildSmsTemplate(1))
                 .receiver("12345")
@@ -95,7 +112,6 @@ class FilterChainTest {
         assertTrue(badPhone.isBlocked());
         assertEquals(400, badPhone.getBlockCode());
 
-        // 2. 邮件格式合法放行 & 非法拦截
         MsgTemplate emailTpl = buildSmsTemplate(1);
         emailTpl.setChannelType(2);
         emailTpl.setTitleTemplate("告警：${service}");
@@ -126,7 +142,7 @@ class FilterChainTest {
         FilterContext ctx = FilterContext.builder()
                 .template(buildSmsTemplate(1))
                 .receiver("13912345678")
-                .params(Map.of("code", "123456")) // 缺少 amount
+                .params(Map.of("code", "123456"))
                 .build();
 
         filterChainExecutor.execute(ctx);
@@ -139,7 +155,6 @@ class FilterChainTest {
 
     @Test
     void shouldBlockBlacklistedReceiverAndSupportDynamicToggle() {
-        // 1. 默认黑名单 13800000000
         FilterContext defaultBlack = FilterContext.builder()
                 .template(buildSmsTemplate(1))
                 .receiver("13800000000")
@@ -150,7 +165,6 @@ class FilterChainTest {
         assertEquals(403, defaultBlack.getBlockCode());
         assertEquals("BlacklistFilter", defaultBlack.getBlockedBy());
 
-        // 2. 动态增删 + null 安全保护
         assertDoesNotThrow(() -> blacklistFilter.addBlacklist(null));
         assertDoesNotThrow(() -> blacklistFilter.removeBlacklist("   "));
 
@@ -224,5 +238,35 @@ class FilterChainTest {
         assertTrue(blackCtx.isBlocked());
         assertEquals("BlacklistFilter", blackCtx.getBlockedBy());
         assertEquals(0, downstreamCalls.get(), "命中黑名单后必须短路，下游频控过滤器不应被调用");
+    }
+
+    @Test
+    void shouldBlockWith429WhenUserRateLimitExceeded() {
+        // 1. 短窗口频控拦截
+        when(redisLuaRateLimiter.tryAcquireUserQuota(anyString(), anyString(), any(RateLimitRule.class)))
+                .thenReturn(UserRateLimitResult.SHORT_WINDOW_EXCEEDED);
+        FilterContext shortCtx = FilterContext.builder()
+                .template(buildSmsTemplate(1))
+                .receiver("13912345678")
+                .params(Map.of("code", "123456", "amount", "10元"))
+                .build();
+        filterChainExecutor.execute(shortCtx);
+        assertTrue(shortCtx.isBlocked());
+        assertEquals(429, shortCtx.getBlockCode());
+        assertEquals("UserRateLimitFilter", shortCtx.getBlockedBy());
+        assertEquals(UserRateLimitResult.SHORT_WINDOW_EXCEEDED.getDefaultMessage(), shortCtx.getBlockReason());
+
+        // 2. 24小时日上限拦截
+        when(redisLuaRateLimiter.tryAcquireUserQuota(anyString(), anyString(), any(RateLimitRule.class)))
+                .thenReturn(UserRateLimitResult.DAILY_LIMIT_EXCEEDED);
+        FilterContext dailyCtx = FilterContext.builder()
+                .template(buildSmsTemplate(1))
+                .receiver("13912345678")
+                .params(Map.of("code", "123456", "amount", "10元"))
+                .build();
+        filterChainExecutor.execute(dailyCtx);
+        assertTrue(dailyCtx.isBlocked());
+        assertEquals(429, dailyCtx.getBlockCode());
+        assertEquals(UserRateLimitResult.DAILY_LIMIT_EXCEEDED.getDefaultMessage(), dailyCtx.getBlockReason());
     }
 }
