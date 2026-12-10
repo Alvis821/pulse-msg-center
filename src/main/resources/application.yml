@@ -45,6 +45,9 @@ mybatis-plus:
       id-type: auto
 
 pulse:
+  send:
+    # V1(false)同步直发基线 vs V2(true)Outbox+RocketMQ异步削峰
+    async-enabled: ${PULSE_ASYNC_ENABLED:true}
   mq:
     topic-high: TOPIC_MSG_HIGH
     topic-normal: TOPIC_MSG_NORMAL

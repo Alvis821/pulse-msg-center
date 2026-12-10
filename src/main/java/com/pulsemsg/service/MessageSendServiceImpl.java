@@ -17,6 +17,7 @@ import com.pulsemsg.entity.SendRecord;
 import com.pulsemsg.entity.SendTask;
 import com.pulsemsg.mapper.SendRecordMapper;
 import com.pulsemsg.mapper.SendTaskMapper;
+import com.pulsemsg.outbox.OutboxMessageService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -28,6 +29,7 @@ import org.springframework.web.client.RestClient;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /**
@@ -47,10 +49,14 @@ public class MessageSendServiceImpl implements MessageSendService {
     private final FilterChainExecutor filterChainExecutor;
     private final SendTaskMapper sendTaskMapper;
     private final SendRecordMapper sendRecordMapper;
+    private final OutboxMessageService outboxMessageService;
     private final RestClient restClient;
 
     @Value("${pulse.mock-sms.base-url:http://127.0.0.1:8080/mock/sms/send}")
     private String mockSmsBaseUrl;
+
+    @Value("${pulse.send.async-enabled:true}")
+    private boolean asyncEnabled;
 
     /**
      * 单条消息同步发送（V1 基线版）。
@@ -71,6 +77,11 @@ public class MessageSendServiceImpl implements MessageSendService {
     public MessageSendResp sendSingle(MessageSendReq req) {
         // 1. 走 Caffeine L1 + Redis L2 多级缓存查模板（不存在自动抛 404）
         MsgTemplate template = templateCacheService.getByCode(req.getTemplateCode());
+
+        // V2 异步模式：过责任链 -> Outbox 单事务落三表 -> afterCommit 异步投递 MQ，主接口毫秒级返回
+        if (asyncEnabled) {
+            return acceptAsyncV2(template, List.of(req.getReceiver()), req.getParams(), req.getBizMsgId(), req.getCreatedBy());
+        }
 
         // 2. 创建并插入批次主任务 send_task（status=1 执行中）
         String taskNo = "TASK-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
@@ -178,6 +189,9 @@ public class MessageSendServiceImpl implements MessageSendService {
         MsgTemplate template = templateCacheService.getByCode(req.getTemplateCode());
 
         List<String> receivers = req.getReceivers() == null ? List.of() : req.getReceivers();
+        if (asyncEnabled) {
+            return acceptAsyncV2(template, receivers, req.getParams(), null, req.getCreatedBy());
+        }
         int totalCount = receivers.size();
 
         String taskNo = "TASK-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
@@ -379,6 +393,103 @@ public class MessageSendServiceImpl implements MessageSendService {
             sendRecordMapper.updateById(record);
             return false;
         }
+    }
+
+    /**
+     * V2 异步削峰受理主路径（单发与批量群发共用）。
+     *
+     * <p>主要处理流程：
+     * 1. 逐条执行前置责任链（参数渲染 -> 黑名单/敏感词 -> Redis ZSet+Lua 频控），划分 BLOCKED 与放行 INIT 列表；
+     * 2. 调用 outboxMessageService.saveAndScheduleDispatch 在单事务内落库 send_task、send_record 与 local_message；
+     * 3. 事务提交后由 afterCommit 异步投递至 RocketMQ 高优/普通 Topic，主接口直接毫秒级返回受理回执。
+     *
+     * @param template       消息模板
+     * @param receivers      接收人列表
+     * @param params         占位符参数
+     * @param customBizMsgId 单发时可选自定义幂等 ID（批量时传 null）
+     * @param createdBy      调用方标识
+     * @return 受理回执（放行记录初始状态为 INIT=0，拦截记录为 BLOCKED=3）
+     */
+    private MessageSendResp acceptAsyncV2(MsgTemplate template,
+                                          List<String> receivers,
+                                          Map<String, String> params,
+                                          String customBizMsgId,
+                                          String createdBy) {
+        int totalCount = receivers.size();
+        List<SendRecord> allRecords = new ArrayList<>(totalCount);
+        List<SendRecord> passedRecords = new ArrayList<>(totalCount);
+        int blockedCount = 0;
+
+        // 1. 逐条过前置责任链安检，按拦截/放行分流组装明细记录
+        for (int i = 0; i < totalCount; i++) {
+            String receiver = receivers.get(i);
+            FilterContext ctx = FilterContext.builder()
+                    .template(template)
+                    .receiver(receiver)
+                    .params(params)
+                    .build();
+            filterChainExecutor.execute(ctx);
+
+            String bizMsgId = (i == 0 && StringUtils.hasText(customBizMsgId))
+                    ? customBizMsgId.trim()
+                    : "MSG-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+
+            SendRecord record = new SendRecord();
+            record.setBizMsgId(bizMsgId);
+            record.setTemplateCode(template.getTemplateCode());
+            record.setChannelType(template.getChannelType());
+            record.setReceiver(receiver);
+            record.setRenderedTitle(ctx.getRenderedTitle() != null ? ctx.getRenderedTitle() : "");
+            record.setRenderedContent(ctx.getRenderedContent() != null ? ctx.getRenderedContent() : "");
+            record.setRetryCount(0);
+
+            if (ctx.isBlocked()) {
+                record.setStatus(RecordStatus.BLOCKED.getCode());
+                record.setFailReason(truncateReason(ctx.getBlockReason()));
+                blockedCount++;
+            } else {
+                record.setStatus(RecordStatus.INIT.getCode());
+                record.setFailReason("");
+                passedRecords.add(record);
+            }
+            allRecords.add(record);
+        }
+
+        // 2. 构造主任务（全部被拦截直接置终态 3-部分失败，存在待投递记录则置 1-执行中，等待消费者原子推进终态）
+        SendTask task = new SendTask();
+        task.setTaskNo("TASK-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16));
+        task.setTemplateCode(template.getTemplateCode());
+        task.setChannelType(template.getChannelType());
+        task.setPriority(template.getPriority());
+        task.setTotalCount(totalCount);
+        task.setSuccessCount(0);
+        task.setFailCount(blockedCount);
+        task.setStatus(passedRecords.isEmpty() ? 3 : 1);
+        task.setCreatedBy(StringUtils.hasText(createdBy) ? createdBy : "system");
+
+        // 3. 单事务写三张表并在 afterCommit 后异步投递 RocketMQ（彻底剥离下游 50ms 网络 RT）
+        outboxMessageService.saveAndScheduleDispatch(task, allRecords, passedRecords);
+
+        // 4. 组装毫秒级受理回执返回调用方
+        List<MessageSendResp.RecordResult> results = new ArrayList<>(totalCount);
+        for (SendRecord record : allRecords) {
+            results.add(MessageSendResp.RecordResult.builder()
+                    .bizMsgId(record.getBizMsgId())
+                    .receiver(record.getReceiver())
+                    .status(record.getStatus())
+                    .failReason(record.getFailReason())
+                    .build());
+        }
+
+        return MessageSendResp.builder()
+                .taskNo(task.getTaskNo())
+                .taskId(task.getId())
+                .totalCount(totalCount)
+                .successCount(0)
+                .failCount(0)
+                .blockedCount(blockedCount)
+                .results(results)
+                .build();
     }
 
     private String truncateReason(String reason) {
