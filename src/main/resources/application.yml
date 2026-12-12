@@ -51,6 +51,19 @@ pulse:
   mq:
     topic-high: TOPIC_MSG_HIGH
     topic-normal: TOPIC_MSG_NORMAL
+  pool:
+    task-timeout-seconds: 10
+    shutdown-await-seconds: 15
+    high:
+      core-pool-size: 8
+      max-pool-size: 16
+      queue-capacity: 64
+      keep-alive-seconds: 60
+    normal:
+      core-pool-size: 4
+      max-pool-size: 8
+      queue-capacity: 16
+      keep-alive-seconds: 60
   webhook:
     # 钉钉 / 飞书群机器人 Webhook 地址（Day 12 配置，用环境变量传入）
     default-url: ${PULSE_WEBHOOK_URL:}
