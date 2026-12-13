@@ -6,6 +6,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.scripting.support.ResourceScriptSource;
 import org.springframework.stereotype.Component;
+import org.springframework.util.StringUtils;
 
 import java.util.Collections;
 import java.util.UUID;
@@ -23,11 +24,18 @@ public class RedisLuaRateLimiter {
     /** 用户滑动窗口频控 Key 前缀：pulse:rl:user:{templateCode}:{receiver} */
     private static final String USER_KEY_PREFIX = "pulse:rl:user:";
 
+    /** 下游渠道令牌桶 Key 前缀：pulse:rl:channel:{channelTag} */
+    private static final String CHANNEL_KEY_PREFIX = "pulse:rl:channel:";
+
     /** 默认 24 小时滚动窗口毫秒数（86,400,000 ms） */
     private static final long DEFAULT_DAILY_WINDOW_MS = 86_400_000L;
 
+    /** 下游令牌桶默认空闲过期时长（60 秒） */
+    private static final long DEFAULT_CHANNEL_TTL_MS = 60_000L;
+
     private final StringRedisTemplate stringRedisTemplate;
     private final DefaultRedisScript<Long> userSlidingWindowScript;
+    private final DefaultRedisScript<Long> channelTokenBucketScript;
 
     public RedisLuaRateLimiter(StringRedisTemplate stringRedisTemplate) {
         this.stringRedisTemplate = stringRedisTemplate;
@@ -36,6 +44,12 @@ public class RedisLuaRateLimiter {
                 new ResourceScriptSource(new ClassPathResource("lua/user_sliding_window.lua"))
         );
         this.userSlidingWindowScript.setResultType(Long.class);
+
+        this.channelTokenBucketScript = new DefaultRedisScript<>();
+        this.channelTokenBucketScript.setScriptSource(
+                new ResourceScriptSource(new ClassPathResource("lua/channel_token_bucket.lua"))
+        );
+        this.channelTokenBucketScript.setResultType(Long.class);
     }
 
     /**
@@ -117,6 +131,67 @@ public class RedisLuaRateLimiter {
             log.warn("用户频控 Redis 执行异常，按 Fail-Open 放行。key={}, templateCode={}, receiver={}",
                     key, templateCode, receiver, e);
             return UserRateLimitResult.ALLOWED;
+        }
+    }
+
+    /**
+     * 使用默认扣减 1 个令牌与 60s 过期时间，尝试获取下游渠道令牌桶配额。
+     *
+     * @param channelTag 渠道标识（SMS / EMAIL / WEBHOOK）
+     * @param capacity   桶最大容量
+     * @param refillRate 每秒匀速补充令牌数（QPS）
+     * @return 获取成功返回 true，被限流返回 false
+     */
+    public boolean tryAcquireChannelToken(String channelTag, int capacity, double refillRate) {
+        return tryAcquireChannelToken(channelTag, capacity, refillRate, 1, DEFAULT_CHANNEL_TTL_MS);
+    }
+
+    /**
+     * 执行 Redis + Lua 下游渠道令牌桶原子限流脚本，保护第三方渠道不被突发流量打爆。
+     *
+     * <p>主要处理流程：
+     * 1. 参数防御：若 channelTag 为空，或 capacity <= 0 / refillRate <= 0 / requested <= 0，直接返回 true（不限流）；
+     * 2. 组装 Key（CHANNEL_KEY_PREFIX + channelTag.trim().toUpperCase()）与 5 个字符串入参：
+     *    capacity、refillRate、System.currentTimeMillis()、requested、ttlMs；
+     * 3. 调用 stringRedisTemplate.execute(channelTokenBucketScript, Collections.singletonList(key), ...)；
+     * 4. 返回 Long.valueOf(1L).equals(res)；
+     * 5. 若 Redis 异常，打印 warn 日志并按 Fail-Open 放行返回 true（防止限流组件异常阻断全部下游触达）。
+     *
+     * @param channelTag 渠道标识（SMS / EMAIL / WEBHOOK）
+     * @param capacity   桶最大容量
+     * @param refillRate 每秒匀速补充令牌数
+     * @param requested  本次消耗令牌数
+     * @param ttlMs      Key 空闲过期时长（毫秒）
+     * @return 拿到令牌返回 true，触发限流返回 false
+     */
+    public boolean tryAcquireChannelToken(String channelTag,
+                                          int capacity,
+                                          double refillRate,
+                                          int requested,
+                                          long ttlMs) {
+        if(!StringUtils.hasText(channelTag)
+                || capacity <= 0
+                || refillRate <= 0
+                || requested <= 0) return true;
+        String key = CHANNEL_KEY_PREFIX + channelTag.trim().toUpperCase();
+        String[] args = new String[]{
+                String.valueOf(capacity),
+                String.valueOf(refillRate),
+                String.valueOf(System.currentTimeMillis()),
+                String.valueOf(requested),
+                String.valueOf(ttlMs)
+        };
+        try {
+            Long res = stringRedisTemplate.execute(
+                    channelTokenBucketScript,
+                    Collections.singletonList(key),
+                    (Object[]) args);
+
+            return Long.valueOf(1L).equals(res);
+        } catch (Exception e) {
+            log.warn("tryAcquireChannelToken failed, fail-open. channelTag={}, capacity={}, refillRate={}, requested={}, ttlMs={}",
+                    channelTag, capacity, refillRate, requested, ttlMs, e);
+            return true;
         }
     }
 }

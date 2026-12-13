@@ -1,14 +1,50 @@
--- TODO (Day 11 手敲实现): 下游渠道 QPS 令牌桶限流脚本（保护三方短信网关不被打爆）
---
--- KEYS[1]: 令牌桶 Hash Key，例如 "pulse:rl:channel:SMS"
--- ARGV[1]: 桶容量（capacity，最大突发令牌数）
--- ARGV[2]: 令牌补充速率（ratePerSec，每秒生成令牌数）
--- ARGV[3]: 当前时间戳（毫秒 nowMs）
--- ARGV[4]: 本次申请令牌数（requested，默认 1）
---
--- 期望实现步骤：
--- 1. 从 Hash 读取上次剩余令牌 tokens 和上次更新时间 lastRefillMs（首次初始化为 capacity）
--- 2. 按时间差补充令牌：tokens = min(capacity, tokens + (nowMs - lastRefillMs) / 1000.0 * ratePerSec)
--- 3. 若 tokens < requested，返回 0（触发限流，消费者抛异常走 RocketMQ 延迟重试）
--- 4. 否则扣减 tokens，更新 Hash 并设置过期时间，返回 1（放行）
+local capacity   = tonumber(ARGV[1])
+local refillRate = tonumber(ARGV[2])
+local nowMs      = tonumber(ARGV[3])
+local requested  = tonumber(ARGV[4])
+local ttlMs      = tonumber(ARGV[5])
+
+-- 1. 参数兜底：不限流 / 非法请求一律直接放行
+if not capacity or not refillRate or not nowMs or not requested then
+    return 1
+end
+if capacity <= 0 or refillRate <= 0 or requested <= 0 then
+    return 1
+end
+
+-- 2. 读取当前桶状态（不存在字段 HMGET 返回 false）
+local data         = redis.call('HMGET', KEYS[1], 'tokens', 'last_refill_ms')
+local tokens       = data[1]
+local lastRefillMs = data[2]
+
+-- 3. 冷启动初始化：任一字段缺失即以满桶 + 当前时间起步
+if not tokens or not lastRefillMs then
+    tokens       = capacity
+    lastRefillMs = nowMs
+else
+    tokens       = tonumber(tokens)
+    lastRefillMs = tonumber(lastRefillMs)
+end
+
+-- 4. 懒惰补充：按时间差匀速补令牌，封顶不超过 capacity（防时钟回拨）
+local elapsedMs = math.max(0, nowMs - lastRefillMs)
+local added     = (elapsedMs / 1000.0) * refillRate
+tokens          = math.min(capacity, tokens + added)
+
+-- 5. 令牌不足直接拒绝：不回写 Hash（避免写放大与浮点累计误差）
+if tokens < requested then
+    return 0
+end
+
+-- 足够则原子扣减并回写（13 位毫秒时间戳必须走 %.0f，避免 Lua 5.1 %d 32 位溢出）
+tokens = tokens - requested
+
+redis.call('HSET', KEYS[1],
+        'tokens',         string.format('%.6f', tokens),
+        'last_refill_ms', string.format('%.0f', math.floor(nowMs)))
+
+if ttlMs and ttlMs > 0 then
+    redis.call('PEXPIRE', KEYS[1], string.format('%.0f', math.floor(ttlMs)))
+end
+
 return 1

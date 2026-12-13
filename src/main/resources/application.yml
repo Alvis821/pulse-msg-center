@@ -64,6 +64,19 @@ pulse:
       max-pool-size: 8
       queue-capacity: 16
       keep-alive-seconds: 60
+  channel-rate-limit:
+    enabled: true
+    ttl-ms: 60000
+    channels:
+      SMS:
+        capacity: 200
+        refill-rate: 100.0
+      EMAIL:
+        capacity: 20
+        refill-rate: 10.0
+      WEBHOOK:
+        capacity: 30
+        refill-rate: 20.0
   webhook:
     # 钉钉 / 飞书群机器人 Webhook 地址（Day 12 配置，用环境变量传入）
     default-url: ${PULSE_WEBHOOK_URL:}
