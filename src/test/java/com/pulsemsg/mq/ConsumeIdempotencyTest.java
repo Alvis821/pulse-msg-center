@@ -3,6 +3,8 @@ package com.pulsemsg.mq;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.pulsemsg.channel.ChannelSender;
+import com.pulsemsg.channel.ChannelSenderFactory;
 import com.pulsemsg.common.enums.ChannelType;
 import com.pulsemsg.common.enums.RecordStatus;
 import com.pulsemsg.entity.SendRecord;
@@ -18,10 +20,6 @@ import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.http.MediaType;
-import org.springframework.http.ResponseEntity;
-import org.springframework.test.util.ReflectionTestUtils;
-import org.springframework.web.client.RestClient;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -52,8 +50,8 @@ class ConsumeIdempotencyTest {
     private SendTaskMapper sendTaskMapper;
     private RedisLuaRateLimiter rateLimiter;
     private ChannelRateLimitProperties rateLimitProperties;
-    private RestClient restClient;
-    private RestClient.ResponseSpec responseSpec;
+    private ChannelSenderFactory channelSenderFactory;
+    private ChannelSender channelSender;
     private ObjectMapper objectMapper;
     private MessageConsumeDispatcher dispatcher;
     private final List<String> createdBizMsgIds = new ArrayList<>();
@@ -78,17 +76,9 @@ class ConsumeIdempotencyTest {
         rateLimitProperties = new ChannelRateLimitProperties();
         objectMapper = new ObjectMapper();
 
-        // 构造链式 Mock RestClient
-        restClient = mock(RestClient.class);
-        RestClient.RequestBodyUriSpec uriSpec = mock(RestClient.RequestBodyUriSpec.class);
-        RestClient.RequestBodySpec bodySpec = mock(RestClient.RequestBodySpec.class);
-        responseSpec = mock(RestClient.ResponseSpec.class);
-        when(restClient.post()).thenReturn(uriSpec);
-        when(uriSpec.uri(anyString())).thenReturn(bodySpec);
-        when(bodySpec.contentType(any(MediaType.class))).thenReturn(bodySpec);
-        when(bodySpec.body(any(Object.class))).thenReturn(bodySpec);
-        when(bodySpec.retrieve()).thenReturn(responseSpec);
-        when(responseSpec.toBodilessEntity()).thenReturn(ResponseEntity.ok().build());
+        channelSenderFactory = mock(ChannelSenderFactory.class);
+        channelSender = mock(ChannelSender.class);
+        when(channelSenderFactory.getSender(anyInt())).thenReturn(channelSender);
 
         when(rateLimiter.tryAcquireChannelToken(anyString(), anyInt(), anyDouble(), anyInt(), anyLong()))
                 .thenReturn(true);
@@ -100,9 +90,8 @@ class ConsumeIdempotencyTest {
                 guard,
                 rateLimiter,
                 rateLimitProperties,
-                restClient
+                channelSenderFactory
         );
-        ReflectionTestUtils.setField(dispatcher, "mockSmsBaseUrl", "http://127.0.0.1:8080/mock/sms/send");
     }
 
     @AfterEach
@@ -145,7 +134,7 @@ class ConsumeIdempotencyTest {
         dispatcher.consume(payloadJson(bizMsgId), "HIGH");
 
         verify(sendRecordMapper, never()).selectOne(any());
-        verify(restClient, never()).post();
+        verify(channelSender, never()).send(any());
         verify(sendTaskMapper, never()).incrementSuccessCount(anyLong());
     }
 
@@ -162,11 +151,11 @@ class ConsumeIdempotencyTest {
 
         // 模拟下游发送耗时 200ms，制造真实并发抢锁窗口
         AtomicInteger downstreamCalls = new AtomicInteger(0);
-        when(responseSpec.toBodilessEntity()).thenAnswer(inv -> {
+        doAnswer(inv -> {
             downstreamCalls.incrementAndGet();
             Thread.sleep(200);
-            return ResponseEntity.ok().build();
-        });
+            return null;
+        }).when(channelSender).send(any());
 
         int threads = 10;
         ExecutorService pool = Executors.newFixedThreadPool(threads);
@@ -225,7 +214,7 @@ class ConsumeIdempotencyTest {
 
         dispatcher.consume(payloadJson(bizMsgId), "NORMAL");
 
-        verify(restClient, never()).post();
+        verify(channelSender, never()).send(any());
         assertTrue(guard.isDone(bizMsgId), "DB 查出已成功时必须回填 Redis 完成态缓存");
         assertFalse(Boolean.TRUE.equals(redisTemplate.hasKey("pulse:msg:lock:" + bizMsgId)), "锁必须在 finally 中释放");
     }
@@ -243,7 +232,7 @@ class ConsumeIdempotencyTest {
         assertThrows(RuntimeException.class, () -> dispatcher.consume(payloadJson(bizMsgId), "NORMAL"));
 
         // 被令牌桶限流时：未调下游、未改 send_record、未写 done、锁已释放可供下次重试抢占
-        verify(restClient, never()).post();
+        verify(channelSender, never()).send(any());
         verify(sendRecordMapper, never()).update(any(), any());
         assertFalse(guard.isDone(bizMsgId));
         assertFalse(Boolean.TRUE.equals(redisTemplate.hasKey("pulse:msg:lock:" + bizMsgId)));
@@ -264,9 +253,8 @@ class ConsumeIdempotencyTest {
                 degradedGuard,
                 rateLimiter,
                 rateLimitProperties,
-                restClient
+                channelSenderFactory
         );
-        ReflectionTestUtils.setField(degradedDispatcher, "mockSmsBaseUrl", "http://127.0.0.1:8080/mock/sms/send");
 
         SendRecord initRecord = new SendRecord();
         initRecord.setBizMsgId(bizMsgId);

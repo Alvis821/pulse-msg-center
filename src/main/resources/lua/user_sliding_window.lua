@@ -37,12 +37,12 @@ if maxWindowMs <= 0 then return 1 end
 redis.call('ZREMRANGEBYSCORE', key, 0, fmtInt(nowMsInt - maxWindowMs))
 
 -- 4. 短窗口校验（当 maxCount > 0 且 windowMs > 0）：
---    用 ZCOUNT KEYS[1] (nowMs - windowMs) nowMs 统计短窗口内次数，若 >= maxCount 直接 return 0
+--    右边界用 '+inf' 而非 nowMsInt，防止多线程/多机跨毫秒乱序到达时漏算 score 略大于当前 nowMs 的刚写入记录
 if maxCount > 0 and windowMs > 0 then
     local shortCnt = redis.call(
             'ZCOUNT', key,
             '(' .. fmtInt(nowMsInt - windowMs),
-            fmtInt(nowMsInt)
+            '+inf'
     )
     if shortCnt >= maxCount then
         return 0
@@ -50,12 +50,12 @@ if maxCount > 0 and windowMs > 0 then
 end
 
 -- 5. 日上限校验（当 dailyMax > 0 且 dailyWindowMs > 0）：
---    用 ZCOUNT KEYS[1] (nowMs - dailyWindowMs) nowMs 统计日窗口内次数，若 >= dailyMax 直接 return -1
+--    右边界同样用 '+inf' 防跨毫秒/多机时钟偏差漏计
 if dailyMax > 0 and dailyWindowMs > 0 then
     local dailyCnt = redis.call(
             'ZCOUNT', key,
             '(' .. fmtInt(nowMsInt - dailyWindowMs),
-            fmtInt(nowMsInt)
+            '+inf'
     )
     if dailyCnt >= dailyMax then
         return -1  -- 日上限拦截，不写入 ZADD
