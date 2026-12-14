@@ -4,9 +4,9 @@ import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.pulsemsg.channel.ChannelSenderFactory;
 import com.pulsemsg.common.enums.ChannelType;
 import com.pulsemsg.common.enums.RecordStatus;
-import com.pulsemsg.dto.MockSmsSendReq;
 import com.pulsemsg.entity.SendRecord;
 import com.pulsemsg.mapper.SendRecordMapper;
 import com.pulsemsg.mapper.SendTaskMapper;
@@ -14,10 +14,7 @@ import com.pulsemsg.ratelimit.ChannelRateLimitProperties;
 import com.pulsemsg.ratelimit.RedisLuaRateLimiter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.RestClient;
 
 import java.time.LocalDateTime;
 
@@ -41,10 +38,7 @@ public class MessageConsumeDispatcher {
     private final ConsumeIdempotencyGuard idempotencyGuard;
     private final RedisLuaRateLimiter redisLuaRateLimiter;
     private final ChannelRateLimitProperties channelRateLimitProperties;
-    private final RestClient restClient;
-
-    @Value("${pulse.mock-sms.base-url:http://127.0.0.1:8080/mock/sms/send}")
-    private String mockSmsBaseUrl;
+    private final ChannelSenderFactory channelSenderFactory;
 
     /**
      * 执行单条 MQ 消息的三层幂等校验、下游令牌桶限流、真实投递与状态机流转。
@@ -164,9 +158,7 @@ public class MessageConsumeDispatcher {
     }
 
     private String resolveChannelTag(Integer channelType) {
-        if (channelType == null) {
-            return null;
-        }
+        if (channelType == null) return null;
         try {
             return ChannelType.fromCode(channelType).getTag();
         } catch (IllegalArgumentException e) {
@@ -175,29 +167,16 @@ public class MessageConsumeDispatcher {
     }
 
     /**
-     * 调用下游触达渠道执行实际发送（Day 9 先统一调用 MockSmsController，Day 12 替换为策略工厂路由）。
+     * 通过策略工厂路由到对应下游发送渠道执行真实投递（MockSMS / 真实 SMTP 邮件 / 钉钉与飞书 Webhook）。
      *
      * <p>主要处理流程：
-     * 1. 构造 MockSmsSendReq（bizMsgId、phone=payload.getReceiver()、content=payload.getRenderedContent()）；
-     * 2. 使用 restClient.post().uri(mockSmsBaseUrl).contentType(MediaType.APPLICATION_JSON).body(req).retrieve().toBodilessEntity() 发起调用；
-     * 3. 若下游返回 503 或超时，RestClient 自动抛出异常，交由上层 consume 捕获并触发 MQ 重试。
+     * 1. 调用 channelSenderFactory.getSender(payload.getChannelType()) 按渠道编码 O(1) 定位发送器；
+     * 2. 调用 sender.send(payload) 执行真实触达（发送失败抛出异常由上层触发 RocketMQ 阶梯重试）。
      *
      * @param payload 反序列化后的 MQ 消息载荷
      */
     private void sendToDownstream(MqMessagePayload payload) {
-        // 1. 构造下游网关请求体（Day 12 将升级为 ChannelSenderFactory 多渠道策略路由）
-        MockSmsSendReq req = new MockSmsSendReq();
-        req.setBizMsgId(payload.getBizMsgId());
-        req.setPhone(payload.getReceiver());
-        req.setContent(payload.getRenderedContent());
-
-        // 2. 发起 HTTP 调用（5xx 或超时自动抛异常，触发 MQ 重试）
-        restClient.post()
-                .uri(mockSmsBaseUrl)
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(req)
-                .retrieve()
-                .toBodilessEntity();
+        channelSenderFactory.getSender(payload.getChannelType()).send(payload);
     }
 
     private String truncateReason(String reason) {
