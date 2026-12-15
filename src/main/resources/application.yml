@@ -64,7 +64,8 @@ pulse:
     high:
       core-pool-size: 8
       max-pool-size: 16
-      queue-capacity: 64
+      # 配合 HighPriorityConsumer.consumeThreadNumber=32：总槽位 16+8=24 < 32，确保非核心线程扩容与 CallerRunsPolicy 反压真实可达
+      queue-capacity: 8
       keep-alive-seconds: 60
     normal:
       core-pool-size: 4

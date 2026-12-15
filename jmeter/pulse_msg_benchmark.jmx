@@ -23,6 +23,15 @@
         <boolProp name="ThreadGroup.same_user_on_next_iteration">true</boolProp>
       </ThreadGroup>
       <hashTree>
+        <CounterConfig guiclass="CounterConfigGui" testclass="CounterConfig" testname="Unique Phone Sequence" enabled="true">
+          <stringProp name="CounterConfig.start">10000000</stringProp>
+          <stringProp name="CounterConfig.end">99999999</stringProp>
+          <stringProp name="CounterConfig.incr">1</stringProp>
+          <stringProp name="CounterConfig.name">phoneSeq</stringProp>
+          <stringProp name="CounterConfig.format">00000000</stringProp>
+          <boolProp name="CounterConfig.per_user">false</boolProp>
+        </CounterConfig>
+        <hashTree/>
         <HeaderManager guiclass="HeaderPanel" testclass="HeaderManager" testname="JSON Headers" enabled="true">
           <collectionProp name="HeaderManager.headers">
             <elementProp name="" elementType="Header">
@@ -38,7 +47,7 @@
             <collectionProp name="Arguments.arguments">
               <elementProp name="" elementType="HTTPArgument">
                 <boolProp name="HTTPArgument.always_encode">false</boolProp>
-                <stringProp name="Argument.value">{"templateCode":"AUTH_LOGIN_CODE","receiver":"139${__Random(10000000,99999999,)}","params":{"code":"${__Random(100000,999999,)}"},"createdBy":"jmeter-bench"}</stringProp>
+                <stringProp name="Argument.value">{"templateCode":"AUTH_LOGIN_CODE","receiver":"1${__P(runPrefix,39)}${phoneSeq}","params":{"code":"${__Random(100000,999999,)}"},"createdBy":"jmeter-bench"}</stringProp>
                 <stringProp name="Argument.metadata">=</stringProp>
               </elementProp>
             </collectionProp>
@@ -55,9 +64,11 @@
           <boolProp name="HTTPSampler.DO_MULTIPART_POST">false</boolProp>
         </HTTPSamplerProxy>
         <hashTree>
-          <ResponseAssertion guiclass="AssertionGui" testclass="ResponseAssertion" testname="Assert code 200" enabled="true">
+          <ResponseAssertion guiclass="AssertionGui" testclass="ResponseAssertion" testname="Assert code 200 and zero blocked/failed" enabled="true">
             <collectionProp name="Asserion.test_strings">
               <stringProp name="12345">"code":200</stringProp>
+              <stringProp name="12346">"blockedCount":0</stringProp>
+              <stringProp name="12347">"failCount":0</stringProp>
             </collectionProp>
             <stringProp name="Assertion.test_field">Assertion.response_data</stringProp>
             <boolProp name="Assertion.assume_success">false</boolProp>

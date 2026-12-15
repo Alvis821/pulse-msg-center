@@ -6,25 +6,24 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.pulsemsg.cache.TemplateCacheService;
 import com.pulsemsg.chain.FilterChainExecutor;
 import com.pulsemsg.chain.FilterContext;
+import com.pulsemsg.channel.ChannelSenderFactory;
 import com.pulsemsg.common.BizException;
 import com.pulsemsg.common.enums.RecordStatus;
 import com.pulsemsg.dto.MessageBatchSendReq;
 import com.pulsemsg.dto.MessageSendReq;
 import com.pulsemsg.dto.MessageSendResp;
-import com.pulsemsg.dto.MockSmsSendReq;
 import com.pulsemsg.entity.MsgTemplate;
 import com.pulsemsg.entity.SendRecord;
 import com.pulsemsg.entity.SendTask;
 import com.pulsemsg.mapper.SendRecordMapper;
 import com.pulsemsg.mapper.SendTaskMapper;
+import com.pulsemsg.mq.MqMessagePayload;
 import com.pulsemsg.outbox.OutboxMessageService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
-import org.springframework.web.client.RestClient;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -50,10 +49,7 @@ public class MessageSendServiceImpl implements MessageSendService {
     private final SendTaskMapper sendTaskMapper;
     private final SendRecordMapper sendRecordMapper;
     private final OutboxMessageService outboxMessageService;
-    private final RestClient restClient;
-
-    @Value("${pulse.mock-sms.base-url:http://127.0.0.1:8080/mock/sms/send}")
-    private String mockSmsBaseUrl;
+    private final ChannelSenderFactory channelSenderFactory;
 
     @Value("${pulse.send.async-enabled:true}")
     private boolean asyncEnabled;
@@ -351,32 +347,32 @@ public class MessageSendServiceImpl implements MessageSendService {
     }
 
     /**
-     * V1 同步调用下游 MockSmsController 网关，并根据结果回写 send_record 状态。
+     * V1 同步模式通过多渠道策略工厂调用下游渠道（MockSMS / 真实 SMTP 邮件 / Webhook），并根据结果回写 send_record 状态。
      *
      * <p>主要处理流程：
-     * 1. 构造 MockSmsSendReq（bizMsgId、phone=record.getReceiver()、content=record.getRenderedContent()）；
-     * 2. 通过 restClient.post().uri(mockSmsBaseUrl).contentType(MediaType.APPLICATION_JSON).body(smsReq).retrieve().toBodilessEntity() 发起同步调用；
-     * 3. 若未抛异常（HTTP 2xx）：将 record 状态置为 SUCCESS(1)、sentAt 置为 LocalDateTime.now()、failReason 置空，更新数据库并返回 true；
-     * 4. 若捕获异常（如 Mock 网关返回 HTTP 503 或超时）：将状态置为 FAILED(2)、截断记录 failReason（防超过 512 字符），更新数据库并返回 false。
+     * 1. 将 SendRecord 组装为 MqMessagePayload（含 bizMsgId、taskId、channelType、receiver、渲染后标题与正文）；
+     * 2. 通过 channelSenderFactory.getSender(record.getChannelType()).send(payload) 路由至对应渠道同步发送；
+     * 3. 若未抛异常：将 record 状态置为 SUCCESS(1)、sentAt 置为 LocalDateTime.now()、failReason 置空，更新数据库并返回 true；
+     * 4. 若捕获异常（如 Mock 网关返回 HTTP 503、超时或三方业务失败）：将状态置为 FAILED(2)、截断记录 failReason，更新数据库并返回 false。
      *
      * @param record 已落库的 INIT 状态明细记录
      * @return 发送成功返回 true，失败返回 false
      */
     private boolean dispatchSyncV1(SendRecord record) {
         try {
-            // 1. 构造下游 Mock 网关请求体（Day 12 将升级为 ChannelSenderFactory 策略路由多渠道）
-            MockSmsSendReq smsReq = new MockSmsSendReq();
-            smsReq.setBizMsgId(record.getBizMsgId());
-            smsReq.setPhone(record.getReceiver());
-            smsReq.setContent(record.getRenderedContent());
+            // 1. 组装统一载荷并经 ChannelSenderFactory 路由到对应渠道（确保切回 V1 时邮件/Webhook 同样正常路由）
+            MqMessagePayload payload = MqMessagePayload.builder()
+                    .bizMsgId(record.getBizMsgId())
+                    .taskId(record.getTaskId())
+                    .templateCode(record.getTemplateCode())
+                    .channelType(record.getChannelType())
+                    .receiver(record.getReceiver())
+                    .renderedTitle(record.getRenderedTitle())
+                    .renderedContent(record.getRenderedContent())
+                    .build();
 
-            // 2. 同步阻塞 HTTP 调用（RestClient 已配 2s 连接超时 / 3s 读超时；HTTP 503 自动抛异常）
-            restClient.post()
-                    .uri(mockSmsBaseUrl)
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .body(smsReq)
-                    .retrieve()
-                    .toBodilessEntity();
+            // 2. 同步阻塞调用对应渠道发送器
+            channelSenderFactory.getSender(record.getChannelType()).send(payload);
 
             // 3. 发送成功：更新明细为 SUCCESS(1) 并记录发送完成时间
             record.setStatus(RecordStatus.SUCCESS.getCode());
@@ -385,9 +381,9 @@ public class MessageSendServiceImpl implements MessageSendService {
             sendRecordMapper.updateById(record);
             return true;
         } catch (Exception e) {
-            // 4. 下游返回 503 或超时：更新明细为 FAILED(2) 并截断保存失败原因
-            log.warn("同步发送下游失败, bizMsgId={}, receiver={}, err={}",
-                    record.getBizMsgId(), record.getReceiver(), e.getMessage());
+            // 4. 下游返回 503、超时或业务错误：更新明细为 FAILED(2) 并截断保存失败原因
+            log.warn("同步发送下游失败, bizMsgId={}, channelType={}, receiver={}, err={}",
+                    record.getBizMsgId(), record.getChannelType(), record.getReceiver(), e.getMessage());
             record.setStatus(RecordStatus.FAILED.getCode());
             record.setFailReason(truncateReason(e.getMessage()));
             sendRecordMapper.updateById(record);
