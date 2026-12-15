@@ -4,6 +4,7 @@ import com.pulsemsg.common.Result;
 import com.pulsemsg.dto.PoolConfigUpdateReq;
 import com.pulsemsg.dto.PoolMetricsSnapshot;
 import com.pulsemsg.executor.ChannelThreadPoolManager;
+import com.pulsemsg.outbox.OutboxMessageService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
@@ -16,6 +17,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * 线程池监控与运行期动态调参接口（/api/monitor）。
@@ -27,6 +29,7 @@ import java.util.List;
 public class MonitorController {
 
     private final ChannelThreadPoolManager threadPoolManager;
+    private final OutboxMessageService outboxMessageService;
 
     /**
      * 查询所有隔离线程池实时状态与累计指标（GET /api/monitor/pools）。
@@ -63,5 +66,16 @@ public class MonitorController {
     public Result<PoolMetricsSnapshot> updatePool(@PathVariable String poolName,
                                                   @Valid @RequestBody PoolConfigUpdateReq req) {
         return Result.ok(threadPoolManager.updatePoolConfig(poolName, req));
+    }
+
+    /**
+     * 查询 Outbox afterCommit 异步投递线程池状态与队列满降级计数（GET /api/monitor/outbox）。
+     *
+     * @return Outbox 异步投递线程池运行指标
+     */
+    @GetMapping("/outbox")
+    @Operation(summary = "查询 Outbox 异步投递监控指标")
+    public Result<Map<String, Object>> getOutboxMetrics() {
+        return Result.ok(outboxMessageService.getAfterCommitPoolMetrics());
     }
 }

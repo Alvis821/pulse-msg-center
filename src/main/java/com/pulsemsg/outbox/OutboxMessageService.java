@@ -22,11 +22,14 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 
 import static com.pulsemsg.entity.LocalMessage.*;
@@ -37,8 +40,9 @@ import static com.pulsemsg.entity.LocalMessage.*;
  * <p>核心机制：
  * 1. 同一个 @Transactional 本地事务内同时写 send_task、send_record 与 local_message(PENDING)；
  * 2. 借助 TransactionSynchronizationManager.registerSynchronization 在事务真正 commit 之后，
- *    异步尝试投递 MQ（绝不在事务提交前发 MQ，杜绝回滚产生幽灵消息）；
- * 3. 若实时投递失败或刚提交事务应用即宕机，由 OutboxRelayScheduler 定时扫表按指数退避兜底补发。
+ *    异步尝试投递 MQ（避免事务回滚产生幽灵消息）；
+ * 3. 若实时投递失败、队列满降级或刚提交事务应用即宕机，由 OutboxRelayScheduler 在最大重试次数（5 次）内按指数退避扫表补发，
+ *    连续失败超限后置为 DEAD(2) 并打印 error 告警等待人工介入。
  */
 @Slf4j
 @Service
@@ -48,8 +52,11 @@ public class OutboxMessageService {
     /** 单条本地消息最大重试投递次数，超过后置为 DEAD(2) 等待人工介入 */
     public static final int MAX_RETRY_COUNT = 5;
 
-    /** 指数退避基数（秒）：第 k 次失败后延迟 5 * 2^(k-1) 秒（5s/10s/20s/40s/80s） */
+    /** 指数退避基数（秒）：第 k 次失败后延迟 5 * 2^(k-1) 秒（5s/10s/20s/40s） */
     private static final long BASE_BACKOFF_SECONDS = 5L;
+
+    /** afterCommit 队列打满告警日志最小打印间隔（5 秒时间窗限频，防刷盘且避免取模跳号） */
+    static final long DROP_WARN_INTERVAL_MS = 5_000L;
 
     private final SendTaskMapper sendTaskMapper;
     private final SendRecordMapper sendRecordMapper;
@@ -57,16 +64,19 @@ public class OutboxMessageService {
     private final MessageProducer messageProducer;
     private final ObjectMapper objectMapper;
 
-    /** afterCommit 队列打满降级交由定时扫表兜底的累计次数（避免静默丢弃无感知） */
+    /** afterCommit 队列打满降级交由定时扫表兜底的累计次数 */
     private final LongAdder afterCommitDroppedCount = new LongAdder();
+
+    /** 上次打印队列打满告警日志的时间戳（毫秒），通过 CAS 实现并发安全的时间窗限频 */
+    private final AtomicLong lastDropWarnTimeMs = new AtomicLong(0L);
 
     private final AtomicInteger afterCommitThreadSeq = new AtomicInteger(1);
 
     /**
      * 事务提交后实时异步投递 MQ 的有界线程池（核心 8 / 最大 16 / 队列 4000）。
-     * 队列满时放弃本次实时内存投递，累加监控计数并限频打 warn 日志；
-     * 因为记录已安全落库 local_message(PENDING)，后台 OutboxRelayScheduler 扫表会 100% 兜底补发，
-     * 绝不丢消息也不抛异常反压阻塞主接口。
+     * 队列满时放弃本次实时内存投递，累加监控计数并按 5 秒时间窗限频打 warn 日志；
+     * 因为记录已落库 local_message(PENDING)，后台 OutboxRelayScheduler 会在最大重试次数（5 次）内扫表补发，
+     * 连续失败超限后置为 DEAD(2) 并打 error 告警转人工介入，避免实时投递反压阻塞主接口。
      */
     private final ThreadPoolExecutor afterCommitExecutor = new ThreadPoolExecutor(
             8, 16, 60L, TimeUnit.SECONDS,
@@ -78,13 +88,26 @@ public class OutboxMessageService {
             },
             (r, executor) -> {
                 afterCommitDroppedCount.increment();
-                long totalDropped = afterCommitDroppedCount.sum();
-                if (totalDropped == 1 || totalDropped % 100 == 0) {
-                    log.warn("Outbox afterCommit 异步投递队列已满，实时任务已转交扫表补偿兜底: totalDropped={}, queueSize={}",
-                            totalDropped, executor.getQueue().size());
+                if (tryAcquireDropWarnWindow(System.currentTimeMillis())) {
+                    log.warn("Outbox afterCommit 异步投递队列已满，实时任务已转交扫表补偿: totalDropped={}, queueSize={}",
+                            afterCommitDroppedCount.sum(), executor.getQueue().size());
                 }
             }
     );
+
+    /**
+     * 通过 AtomicLong CAS 判断当前时间是否进入新的 5 秒告警日志窗口，避免高并发下取模跳号或重复刷屏。
+     *
+     * @param nowMs 当前毫秒时间戳
+     * @return 获得本窗口打印权限返回 true，否则返回 false
+     */
+    boolean tryAcquireDropWarnWindow(long nowMs) {
+        long prev = lastDropWarnTimeMs.get();
+        if (prev != 0L && nowMs - prev < DROP_WARN_INTERVAL_MS) {
+            return false;
+        }
+        return lastDropWarnTimeMs.compareAndSet(prev, nowMs);
+    }
 
     /**
      * 获取 afterCommit 实时投递因队列打满转交扫表补偿的累计次数。
@@ -93,6 +116,26 @@ public class OutboxMessageService {
      */
     public long getAfterCommitDroppedCount() {
         return afterCommitDroppedCount.sum();
+    }
+
+    /**
+     * 汇总 Outbox afterCommit 异步投递线程池的运行状态与降级计数，供监控接口暴露可观测指标。
+     *
+     * @return Outbox 异步投递线程池监控指标 Map
+     */
+    public Map<String, Object> getAfterCommitPoolMetrics() {
+        Map<String, Object> metrics = new LinkedHashMap<>();
+        metrics.put("poolName", "outbox-after-commit");
+        metrics.put("corePoolSize", afterCommitExecutor.getCorePoolSize());
+        metrics.put("maxPoolSize", afterCommitExecutor.getMaximumPoolSize());
+        metrics.put("activeCount", afterCommitExecutor.getActiveCount());
+        metrics.put("poolSize", afterCommitExecutor.getPoolSize());
+        metrics.put("queueSize", afterCommitExecutor.getQueue().size());
+        metrics.put("queueRemainingCapacity", afterCommitExecutor.getQueue().remainingCapacity());
+        metrics.put("completedTaskCount", afterCommitExecutor.getCompletedTaskCount());
+        metrics.put("afterCommitDroppedCount", getAfterCommitDroppedCount());
+        metrics.put("shutdown", afterCommitExecutor.isShutdown());
+        return metrics;
     }
 
     @PreDestroy
