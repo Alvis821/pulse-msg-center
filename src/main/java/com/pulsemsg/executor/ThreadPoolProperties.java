@@ -21,8 +21,8 @@ public class ThreadPoolProperties {
     /** 应用优雅停机时等待线程池排空存量任务的最大时长（秒） */
     private long shutdownAwaitSeconds = 15L;
 
-    /** 高优实时通道线程池配置（验证码 / 紧急告警） */
-    private PoolSpec high = new PoolSpec(8, 16, 64, 60L);
+    /** 高优实时通道线程池配置（验证码 / 紧急告警；总槽位 max 16 + queue 8 = 24 < 消费线程 32，确保扩容与 CallerRunsPolicy 可达） */
+    private PoolSpec high = new PoolSpec(8, 16, 8, 60L);
 
     /** 普通批量通道线程池配置（营销推广 / 常规通知） */
     private PoolSpec normal = new PoolSpec(4, 8, 16, 60L);

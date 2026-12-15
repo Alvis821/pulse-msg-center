@@ -19,7 +19,7 @@ import org.springframework.stereotype.Component;
 @RocketMQMessageListener(
         topic = "${pulse.mq.topic-high:TOPIC_MSG_HIGH}",
         consumerGroup = "pulse-high-consumer-group",
-        consumeThreadNumber = 16,
+        consumeThreadNumber = 32,
         maxReconsumeTimes = 3
 )
 public class HighPriorityConsumer implements RocketMQListener<String> {
