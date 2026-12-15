@@ -1,6 +1,6 @@
 # PulseMsg — 企业级多渠道消息触达中台
 
-基于 **Spring Boot 3 + MySQL 8 + Redis 7 + RocketMQ + JUC + Docker** 构建的高并发多渠道消息触达中台（单体多包精简高并发版）。
+基于 **JDK 21 + Spring Boot 3.2 + MySQL 8 + Redis 7 + RocketMQ 5.1 + Caffeine + JUC + Docker** 构建的高并发多渠道消息触达中台（单体多包精简高并发架构）。支持多级缓存、责任链前置治理、滑动窗口/令牌桶双层 Lua 限流、Outbox 本地消息表事务防丢、双 Topic 物理隔离、JUC 双隔离线程池、消费端三层幂等闭环、策略工厂多渠道路由以及死信告警与一键重放。
 
 ## 系统架构
 
@@ -8,26 +8,91 @@
 
 ## 核心技术亮点
 
-- **多级缓存**：Caffeine（L1）+ Redis（L2）缓存高频消息模板，解决穿透/击穿/雪崩与双写一致性。
-- **责任链前置治理**：Spring `@Order` 自动装配责任链（参数渲染 → 黑名单/敏感词 → **Redis ZSet + Lua 滑动窗口频控**）。
-- **Outbox 本地消息表**：单事务落库业务明细与 `local_message` + 定时扫表补偿，解决本地事务与发 MQ 原子性。
-- **RocketMQ 优先级隔离与容错**：高优实时通道与批量群发通道物理隔离，配合阶梯重试 `%RETRY%` 与死信队列 `%DLQ%` 落库告警重放。
-- **高可靠消费幂等**：Redis 完成态缓存 + 短 TTL 防并发锁 + MySQL `biz_msg_id` 唯一索引与状态机乐观锁。
-- **JUC 隔离线程池**：自定义 `ThreadPoolExecutor` 按优先级隔离资源，支持回压拒绝策略、优雅停机、动态调参及 `LongAdder` 监控。
-- **策略 + 工厂多渠道路由**：支持真实邮件（JavaMail）、钉钉/飞书 Webhook，以及可配延迟与随机失败率的 Mock 短信压测网关。
+- **多级缓存治理（L1 Caffeine + L2 Redis）**：缓存高频消息模板，落地空值占位防穿透、Redis `SET NX` 互斥锁 + 双检防击穿、随机 TTL 防雪崩、Cache-Aside（先更 DB、再删 L2 后删 L1）与 Fail-Open 容错降级。
+- **责任链前置安检与用户级频控**：利用 Spring IoC 按 `@Order` 自动注入 `List<MessageFilter>`（参数校验与 `${var}` 安全渲染 → 黑名单/敏感词拦截 → **Redis `ZSet` + Lua 原子双阈值滑动窗口频控**），单次请求拦截状态位短路不抛异常、不污染批量循环与频控配额。
+- **Outbox 本地消息表事务闭环**：单 `@Transactional` 事务原子落库 `send_task` + `send_record(INIT)` + `local_message(PENDING)`，通过 `TransactionSynchronizationManager.afterCommit()` 提交有界 `DiscardPolicy` 线程池即时异步发 MQ；配合 `@Scheduled` + Redis 分布式锁 + `LIMIT 100` + 指数退避（`5s → 10s → 20s → 40s`）扫表补偿，杜绝幽灵消息与宕机丢消息。
+- **RocketMQ 高低优物理隔离与死信自愈**：按模板优先级路由至 `TOPIC_MSG_HIGH`（验证码/系统告警）与 `TOPIC_MSG_NORMAL`（营销/常规通知）独立消费组；消费失败走 `%RETRY%` 阶梯重试，耗尽后进入 `%DLQ%` 由死信消费者自动收口终态 `FAILED(2)` 并落库 `dlq_alert_log`，支持排障后人工一键重放自愈。
+- **JUC 双隔离线程池与动态调参**：显式 7 参数 + 有界 `ArrayBlockingQueue` + 非守护命名 `ThreadFactory`；高优池采用自定义 `CallerRunsPolicy`（含关机抛异常防 `Future.get` 死等）保障低延迟，普通批量池采用 `AbortPolicy` 借 RocketMQ `%RETRY%` 退避削峰；统一 `submit() + Future.get(timeout)` 杜绝内存队列假签收，支持运行期安全顺序热调参、`LongAdder` 分段监控与 `@PreDestroy` 两阶段优雅停机。
+- **消费端三层幂等闭环 + 下游令牌桶限流**：Redis 24h 完成态快判 → Redis 30s 短锁（抢锁失败必抛异常走 `RECONSUME_LATER`，Redis 故障降级 `DEGRADED_LOCK_TOKEN`）→ MySQL 查库二次确认与 `WHERE status=0` 状态机乐观锁；配合单 Key `O(1)` 空间 Hash 令牌桶 Lua 脚本（懒惰计算 + 拒绝不回写）保护下游三方网关。
+- **策略 + 工厂多渠道路由**：Spring IoC 注入 `List<ChannelSender>` 装配至 `EnumMap` + `Collections.unmodifiableMap` 安全发布与启动期 Fail-Fast；接入 Mock 短信压测网关、真实邮件（JavaMail SMTP）及钉钉/飞书 Webhook（自动解析 HTTP 200 响应体内非 0 业务码防假成功）。
 
-## 快速启动（本地中间件）
+---
+
+## JMeter 压测对比（同机同脚本实测）
+
+- **压测环境**：单机 Docker（MySQL 8.0 `innodb_flush_log_at_trx_commit=1` + Redis 7.2 + RocketMQ 5.1.4），MockSMS 固定网络延迟 **`50ms`**、故障率 `0%`；脚本 [jmeter/pulse_msg_benchmark.jmx](jmeter/pulse_msg_benchmark.jmx)（动态随机手机号防频控干扰），20 线程预热 5s 后各持续压测 20s。
+
+| 架构方案 | 并发线程数 | 20s 样本数 | 实际 QPS | 平均 RT | P50 | P95 | P99 | Max RT | 错误率 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **V1 同步直发基线** | 50 | 7,932 | 396.1 /s | 117.0 ms | 117 ms | 140 ms | 166 ms | 193 ms | 0.00% |
+| **V1 同步直发基线** | 80 | 8,200 | 408.7 /s | 181.1 ms | 186 ms | 225 ms | 254 ms | 314 ms | 0.00% |
+| **V2 异步削峰（默认 HikariCP=10）** | 50 | 17,641 | 882.8 /s | 49.8 ms | 52 ms | 65 ms | 88 ms | 173 ms | 0.00% |
+| **V2 异步削峰（默认 HikariCP=10）** | 80 | 19,151 | 957.1 /s | 73.3 ms | 79 ms | 90 ms | 141 ms | 177 ms | 0.00% |
+| **V2 异步削峰（默认 HikariCP=10）** | 120 | 20,599 | 1,026.8 /s | 102.4 ms | 108 ms | 124 ms | 157 ms | 320 ms | 0.00% |
+| **V2 异步削峰（连接池 + JDBC 调优后）** | 50 | 36,472 | **1,828.8 /s** | **24.0 ms** | 23 ms | 33 ms | **39 ms** | 89 ms | 0.00% |
+| **V2 异步削峰（连接池 + JDBC 调优后）** | 80 | 40,880 | **2,048.4 /s** | **34.3 ms** | 35 ms | 47 ms | **57 ms** | 91 ms | 0.00% |
+| **V2 异步削峰（连接池 + JDBC 调优后）** | 120 | 42,825 | **2,145.3 /s** | **49.1 ms** | 51 ms | 66 ms | **91 ms** | 140 ms | 0.00% |
+
+**核心收益（80 并发同口径对比）**：
+- 吞吐量由 `408.7 QPS` 提升至 **`2,048.4 QPS`（5.01×）**，120 并发峰值达 **`2,145.3 QPS`** 且全程 **0 错误**；
+- 平均 RT 由 `181.1 ms` 降至 **`34.3 ms`（-81.1%）**，P99 由 `254 ms` 降至 **`57 ms`（-77.6%）**；
+- 物理隔离实测：将普通池热调至 `2/2`、下游延迟拉至 `450ms` 并突发灌入 30 条营销短信，普通池触发 12 次 `AbortPolicy` 回压并经 `%RETRY%` **30/30 自愈**；同一瞬间的高优验证码走高优池 **`578ms`** 零卡顿送达。
+
+---
+
+## 真实工程调优与高并发排障实录
+
+1. **调优案例一：V2 异步压测连接池瓶颈定位与调优（`957 → 2,048 QPS`）**
+   - **现象**：V2 剥离下游 50ms 网络耗时后，80 并发 QPS 仅从 50 并发的 `882.8` 微涨至 `957.1`，而平均 RT 随并发线性翻倍（`49.8ms → 73.3ms → 102.4ms`），呈现典型固定并发队列排队特征。
+   - **根因**：Spring Boot 默认 HikariCP 仅 10 个连接，但 V2 受理写库事务、`afterCommitExecutor` 回写 `SENT`、消费者状态机更新三路并发抢占同一连接池，导致大量 Tomcat 线程排队等连接，且未充分触发 InnoDB `innodb_flush_log_at_trx_commit=1` 的组提交（Group Commit）。
+   - **解法与效果**：将 HikariCP 调优至 `minimum-idle=16 / maximum-pool-size=40`、开启 MySQL JDBC 预编译语句缓存与批处理改写（`cachePrepStmts` / `useServerPrepStmts` / `rewriteBatchedStatements`）并扩充 Lettuce 池至 64；80 并发吞吐直接翻倍至 **`2,048.4 QPS`（+114%）**，P99 从 `141ms` 压至 **`57ms`**。
+
+2. **调优案例二：20 万行 `send_record` 慢 SQL 联合索引优化（`43.4ms → 0.087ms`）**
+   - **场景**：运营后台按模板与状态排查近期失败明细：`SELECT id, biz_msg_id, receiver, fail_reason, created_at FROM send_record WHERE template_code = 'AUTH_LOGIN_CODE' AND status = 2 ORDER BY created_at DESC LIMIT 20`。
+   - **优化前**：`EXPLAIN` 为 `type=ALL`、`Extra=Using where; Using filesort`，`EXPLAIN ANALYZE` 实测扫描全部 `200,000` 行耗时 **`41.5 ~ 43.4 ms`**。
+   - **优化后**：按“等值列放左、排序列放右”新增联合索引 `idx_tpl_status_created (template_code, status, created_at)`；`EXPLAIN` 变为 `type=ref`、`Extra=Backward index scan`（彻底消除 `filesort`），实际仅倒序读取 20 行，耗时降至 **`0.087 ms`**（提速 **~500×**）。
+
+3. **并发排障案例：根治滑动窗口 Lua 脚本跨毫秒并发超发**
+   - **现象**：20 线程并发抢 3 个频控配额的自动化测试偶发放出 4 条。
+   - **根因**：`nowMs` 在 Java 端生成，线程 A 取到 `1000` 后短暂挂起 0.5ms，线程 B/C/D 取到 `1001` 抢先写满 3 条；线程 A 醒来执行原版 `ZCOUNT key (1000-window) 1000` 时，右边界写死 `1000` 漏算了 `score=1001` 的 3 条记录导致超发。
+   - **解法**：将 `user_sliding_window.lua` 两处 `ZCOUNT` 右边界改为 **`'+inf'`**，同时根治单机跨毫秒乱序与多机 NTP 时钟偏差。
+
+---
+
+## 快速启动
+
+### 方式一：本地开发模式（Docker 仅启 4 个中间件，IDEA 启动应用）
 
 ```bash
 cd docker
 docker compose up -d
+# 返回项目根目录启动应用或运行全量 44 项自动化测试
+mvn spring-boot:run
 ```
 
-启动后访问接口文档：`http://localhost:8080/doc.html`
+### 方式二：全栈一键容器化部署（5 容器全自动启动）
 
-## JMeter 压测对比（待 Day 6 & Day 15 填入真实数据）
+```bash
+cd docker
+docker compose -f docker-compose.yml -f docker-compose.full.yml up -d --build
+```
 
-| 方案 | 并发线程数 | QPS | 平均 RT (ms) | P99 (ms) | 错误率 |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| V1 同步直发基线 | TBD | TBD | TBD | TBD | TBD |
-| V2 异步削峰 + 多级缓存 + 隔离线程池 | TBD | TBD | TBD | TBD | TBD |
+启动完成后访问：
+- **Knife4j 在线接口文档**：`http://localhost:8080/doc.html`
+- **健康检查**：`http://localhost:8080/actuator/health`
+- **线程池实时监控**：`GET http://localhost:8080/api/monitor/pools`
+
+> 真实邮件与 Webhook 凭证均通过环境变量注入（`MAIL_USERNAME` / `MAIL_PASSWORD` / `PULSE_WEBHOOK_URL`），严禁将明文密钥提交至仓库。
+
+---
+
+## 核心 API 一览
+
+| 模块 | 方法与路径 | 说明 |
+| :--- | :--- | :--- |
+| 模板管理 | `POST/GET/PUT/DELETE /api/templates/**` | 模板 CRUD + `GET /api/templates/cache/stats` 查看 L1 命中率 |
+| 消息发送 | `POST /api/messages/send` · `POST /api/messages/batch` | 单发 / 批量群发（支持 `pulse.send.async-enabled` 切换 V1/V2） |
+| 进度查询 | `GET /api/messages/tasks/{taskNo}` · `GET /api/messages/records` | 批次主任务进度与发送明细分页查询 |
+| 线程池治理 | `GET/PUT /api/monitor/pools/{poolName}` | 查看高优/普通池实时快照 + 运行期热调参 |
+| 死信运维 | `GET /api/dlq/alerts` · `POST /api/dlq/alerts/{id}/replay\|ignore` | 死信告警查询、幂等忽略与人工一键重放 |
+| 压测网关 | `POST /mock/sms/config` · `GET /mock/sms/stats` | 动态注入 Mock 短信延迟（ms）与故障率（0.0~1.0） |

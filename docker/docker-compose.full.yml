@@ -1,0 +1,51 @@
+# 全栈一键容器化部署叠加文件（在 docker-compose.yml 基础上启动应用容器 pulse-app）
+# 用法：cd docker && docker compose -f docker-compose.yml -f docker-compose.full.yml up -d --build
+services:
+  mysql:
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  redis:
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rmqbroker:
+    volumes:
+      - ./broker-docker.conf:/home/rocketmq/rocketmq-5.1.4/conf/broker-docker.conf:ro
+    command: sh mqbroker -n rmqnamesrv:9876 -c /home/rocketmq/rocketmq-5.1.4/conf/broker-docker.conf
+
+  pulse-app:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: pulse-msg-center:latest
+    container_name: pulse-app
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rmqbroker:
+        condition: service_started
+    ports:
+      - "8080:8080"
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USERNAME: root
+      MYSQL_PASSWORD: root
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      ROCKETMQ_NAMESRV: rmqnamesrv:9876
+      MOCK_SMS_BASE_URL: http://127.0.0.1:8080/mock/sms/send
+      PULSE_ASYNC_ENABLED: "true"
+      MAIL_USERNAME: ${MAIL_USERNAME:-}
+      MAIL_PASSWORD: ${MAIL_PASSWORD:-}
+      PULSE_WEBHOOK_URL: ${PULSE_WEBHOOK_URL:-}
