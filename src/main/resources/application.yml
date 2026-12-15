@@ -6,20 +6,27 @@ spring:
     name: pulse-msg-center
   datasource:
     driver-class-name: com.mysql.cj.jdbc.Driver
-    # docker-compose 默认映射 3307（避免与宿主机本地 3306 冲突）；若改用本地 MySQL 请改为 3306
-    url: jdbc:mysql://127.0.0.1:3307/pulse_msg?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai
-    username: root
+    # docker-compose 默认映射 3307（避免与宿主机本地 3306 冲突）；容器内通过 MYSQL_HOST/MYSQL_PORT 注入
+    url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3307}/pulse_msg?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&cachePrepStmts=true&prepStmtCacheSize=250&prepStmtCacheSqlLimit=2048&useServerPrepStmts=true&rewriteBatchedStatements=true
+    username: ${MYSQL_USERNAME:root}
     password: ${MYSQL_PASSWORD:root}
+    hikari:
+      pool-name: PulseMsgHikariPool
+      minimum-idle: 16
+      maximum-pool-size: 40
+      connection-timeout: 5000
+      idle-timeout: 300000
+      max-lifetime: 1800000
   data:
     redis:
-      host: 127.0.0.1
-      port: 6379
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
       timeout: 3000ms
       lettuce:
         pool:
-          max-active: 32
-          max-idle: 16
-          min-idle: 4
+          max-active: 64
+          max-idle: 32
+          min-idle: 8
   # 真实邮件渠道（Day 12 配置 QQ/163 SMTP 授权码时通过环境变量注入，勿提交明文密码到 Git）
   mail:
     host: ${MAIL_HOST:smtp.qq.com}
@@ -31,7 +38,7 @@ spring:
       mail.smtp.ssl.enable: true
 
 rocketmq:
-  name-server: 127.0.0.1:9876
+  name-server: ${ROCKETMQ_NAMESRV:127.0.0.1:9876}
   producer:
     group: pulse-msg-producer-group
     send-message-timeout: 3000
@@ -81,7 +88,7 @@ pulse:
     # 钉钉 / 飞书群机器人 Webhook 地址（Day 12 配置，用环境变量传入）
     default-url: ${PULSE_WEBHOOK_URL:}
   mock-sms:
-    base-url: http://127.0.0.1:8080/mock/sms/send
+    base-url: ${MOCK_SMS_BASE_URL:http://127.0.0.1:8080/mock/sms/send}
 
 knife4j:
   enable: true

@@ -60,7 +60,8 @@ CREATE TABLE IF NOT EXISTS send_record (
     PRIMARY KEY (id),
     UNIQUE KEY uk_biz_msg_id (biz_msg_id),
     KEY idx_task_status (task_id, status),
-    KEY idx_receiver_created (receiver, created_at)
+    KEY idx_receiver_created (receiver, created_at),
+    KEY idx_tpl_status_created (template_code, status, created_at)
 ) ENGINE=InnoDB COMMENT='单条消息发送明细与状态机表';
 
 -- 4. Outbox 本地消息表（保证本地事务写库与发 MQ 原子性）
