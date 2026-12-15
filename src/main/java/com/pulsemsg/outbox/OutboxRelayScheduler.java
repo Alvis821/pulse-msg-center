@@ -15,6 +15,7 @@ import java.time.LocalDateTime;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Outbox 本地消息表定时扫表补偿调度器（防丢最后一道防线）。
@@ -31,10 +32,16 @@ public class OutboxRelayScheduler {
     private static final String RELAY_LOCK_KEY = "pulse:outbox:relay:lock";
 
     /** 分布式锁自动过期时间（秒），防调度节点异常宕机死锁 */
-    private static final long LOCK_TTL_SECONDS = 10L;
+    private static final long LOCK_TTL_SECONDS = 15L;
 
-    /** 单轮最多扫描补偿条数，防止积压过大单次扫表撑爆内存或超时 */
-    private static final int BATCH_SIZE = 100;
+    /** 单轮扫表软超时预算（毫秒），严格小于锁 TTL 预留 5 秒安全余量，防锁过期引发多实例并发重扫 */
+    private static final long MAX_ROUND_DURATION_MS = 10_000L;
+
+    /** 单次 SQL 最多拉取条数，防止积压过大单次扫表撑爆 JVM 内存 */
+    static final int BATCH_SIZE = 100;
+
+    /** 单轮调度满批时最多连续补偿批次数（10 批 × 100 条 = 1000 条/轮），兼顾积压恢复速度与锁安全 */
+    static final int MAX_BATCHES_PER_ROUND = 10;
 
     /** 原子校验锁归属并释放锁的 Lua 脚本 */
     private static final DefaultRedisScript<Long> UNLOCK_SCRIPT = new DefaultRedisScript<>(
@@ -47,17 +54,16 @@ public class OutboxRelayScheduler {
     private final StringRedisTemplate stringRedisTemplate;
 
     /**
-     * 每 5 秒扫描一批到期的 PENDING 本地消息并补偿投递至 RocketMQ。
+     * 每 1 秒调度一次：抢占分布式锁后按批连续扫描并补偿到期的 PENDING 本地消息。
      *
      * <p>主要处理流程：
-     * 1. 生成唯一 lockValue（UUID），通过 SET NX EX 10 尝试抢占 RELAY_LOCK_KEY 分布式锁；
-     *    若未抢到锁（其他实例正在扫表）直接 return 跳过本轮；
-     * 2. 在 try 块中查询待补偿列表（精准命中联合索引 idx_status_next_retry(status, next_retry_time)）：
-     *    WHERE status = 0 AND next_retry_time <= LocalDateTime.now() ORDER BY next_retry_time ASC LIMIT 100；
-     * 3. 若列表为空直接返回；否则遍历逐条调用 outboxMessageService.relaySingle(msg)，统计成功与失败条数并打 info 日志；
-     * 4. finally 块中调用 unlockSafely(lockValue) 释放分布式锁。
+     * 1. 生成唯一 lockValue（UUID），通过 SET NX EX 15 尝试抢占 RELAY_LOCK_KEY 分布式锁；未抢到则直接跳过；
+     * 2. 在 10 秒软超时预算与最多 10 批上限内循环拉取到期 PENDING 记录（命中联合索引 idx_status_next_retry，每次 LIMIT 100）；
+     * 3. 逐条调用 outboxMessageService.relaySingle(msg) 补偿投递；若单批全部失败说明 MQ 不可用，立即退出循环避免空转施压；
+     * 4. 若本批不足 100 条说明到期积压已清空则提前结束，打印本轮汇总日志；
+     * 5. finally 块中通过 Lua 脚本安全释放分布式锁。
      */
-    @Scheduled(fixedDelay = 5000)
+    @Scheduled(fixedDelay = 1000)
     public void relayPendingMessages() {
         // 1. 抢占 Redis 分布式锁，防止多实例部署时同时扫出同一批 PENDING 记录重复发 MQ
         String lockValue = UUID.randomUUID().toString();
@@ -74,32 +80,61 @@ public class OutboxRelayScheduler {
         }
 
         try {
-            // 2. 命中联合索引 idx_status_next_retry(status, next_retry_time) 拉取最多 100 条到期记录
-            LocalDateTime now = LocalDateTime.now();
-            List<LocalMessage> messages = localMessageMapper.selectList(
-                    Wrappers.<LocalMessage>lambdaQuery()
-                            .eq(LocalMessage::getStatus, LocalMessage.STATUS_PENDING)
-                            .le(LocalMessage::getNextRetryTime, now)
-                            .orderByAsc(LocalMessage::getNextRetryTime)
-                            .last("LIMIT " + BATCH_SIZE));
+            long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(MAX_ROUND_DURATION_MS);
+            int totalScanned = 0;
+            int totalSuccess = 0;
+            int totalFail = 0;
+            int batches = 0;
 
-            if (messages.isEmpty()) {
-                return;
-            }
+            // 2. 在时间预算与批次上限内连续排空积压，避免单轮只捞 100 条导致积压恢复过慢
+            while (batches < MAX_BATCHES_PER_ROUND && System.nanoTime() < deadlineNanos) {
+                LocalDateTime now = LocalDateTime.now();
+                List<LocalMessage> messages = localMessageMapper.selectList(
+                        Wrappers.<LocalMessage>lambdaQuery()
+                                .eq(LocalMessage::getStatus, LocalMessage.STATUS_PENDING)
+                                .le(LocalMessage::getNextRetryTime, now)
+                                .orderByAsc(LocalMessage::getNextRetryTime)
+                                .last("LIMIT " + BATCH_SIZE));
 
-            // 3. 逐条补偿投递，统计本轮结果
-            int successCount = 0;
-            int failCount = 0;
-            for (LocalMessage msg : messages) {
-                if (outboxMessageService.relaySingle(msg)) {
-                    successCount++;
-                } else {
-                    failCount++;
+                if (messages.isEmpty()) {
+                    break;
+                }
+
+                batches++;
+                int batchSuccess = 0;
+                int batchFail = 0;
+                for (LocalMessage msg : messages) {
+                    if (System.nanoTime() >= deadlineNanos) {
+                        log.warn("Outbox 扫表补偿接近锁时间预算上限，提前结束本轮等待下次调度: batches={}, scanned={}",
+                                batches, totalScanned);
+                        break;
+                    }
+                    totalScanned++;
+                    if (outboxMessageService.relaySingle(msg)) {
+                        batchSuccess++;
+                        totalSuccess++;
+                    } else {
+                        batchFail++;
+                        totalFail++;
+                    }
+                }
+
+                // 本批全败（如 Broker 宕机）时立即退避，防止在死链路上连扫多批打满锁超时
+                if (batchSuccess == 0 && batchFail > 0) {
+                    log.warn("Outbox 扫表本批投递全部失败（疑似 Broker 异常），提前终止本轮连扫: fail={}", batchFail);
+                    break;
+                }
+                if (messages.size() < BATCH_SIZE) {
+                    break;
                 }
             }
-            log.info("Outbox 扫表补偿完成: scanned={}, success={}, fail={}", messages.size(), successCount, failCount);
+
+            if (totalScanned > 0) {
+                log.info("Outbox 扫表补偿完成: batches={}, scanned={}, success={}, fail={}",
+                        batches, totalScanned, totalSuccess, totalFail);
+            }
         } finally {
-            // 4. 无论成功或异常，均通过 Lua 脚本安全释放属于本次调度的锁
+            // 3. 无论成功或异常，均通过 Lua 脚本安全释放属于本次调度的锁
             unlockSafely(lockValue);
         }
     }

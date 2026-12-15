@@ -26,6 +26,8 @@ import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.LongAdder;
 
 import static com.pulsemsg.entity.LocalMessage.*;
 
@@ -55,25 +57,56 @@ public class OutboxMessageService {
     private final MessageProducer messageProducer;
     private final ObjectMapper objectMapper;
 
+    /** afterCommit 队列打满降级交由定时扫表兜底的累计次数（避免静默丢弃无感知） */
+    private final LongAdder afterCommitDroppedCount = new LongAdder();
+
+    private final AtomicInteger afterCommitThreadSeq = new AtomicInteger(1);
+
     /**
-     * 事务提交后实时异步投递 MQ 的轻量有界线程池（核心4/最大8/队列2000）。
-     * 队列满时采用 DiscardPolicy 丢弃本次实时尝试，因为记录已安全落库 local_message(PENDING)，
-     * 后台 OutboxRelayScheduler 扫表任务会 100% 兜底补发，绝不丢消息也不反压阻塞主接口！
+     * 事务提交后实时异步投递 MQ 的有界线程池（核心 8 / 最大 16 / 队列 4000）。
+     * 队列满时放弃本次实时内存投递，累加监控计数并限频打 warn 日志；
+     * 因为记录已安全落库 local_message(PENDING)，后台 OutboxRelayScheduler 扫表会 100% 兜底补发，
+     * 绝不丢消息也不抛异常反压阻塞主接口。
      */
     private final ThreadPoolExecutor afterCommitExecutor = new ThreadPoolExecutor(
-            4, 8, 60L, TimeUnit.SECONDS,
-            new ArrayBlockingQueue<>(2000),
+            8, 16, 60L, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(4000),
             r -> {
-                Thread t = new Thread(r, "outbox-after-commit");
-                t.setDaemon(true);
+                Thread t = new Thread(r, "outbox-after-commit-" + afterCommitThreadSeq.getAndIncrement());
+                t.setDaemon(false);
                 return t;
             },
-            new ThreadPoolExecutor.DiscardPolicy()
+            (r, executor) -> {
+                afterCommitDroppedCount.increment();
+                long totalDropped = afterCommitDroppedCount.sum();
+                if (totalDropped == 1 || totalDropped % 100 == 0) {
+                    log.warn("Outbox afterCommit 异步投递队列已满，实时任务已转交扫表补偿兜底: totalDropped={}, queueSize={}",
+                            totalDropped, executor.getQueue().size());
+                }
+            }
     );
+
+    /**
+     * 获取 afterCommit 实时投递因队列打满转交扫表补偿的累计次数。
+     *
+     * @return 累计降级转交扫表次数
+     */
+    public long getAfterCommitDroppedCount() {
+        return afterCommitDroppedCount.sum();
+    }
 
     @PreDestroy
     public void shutdown() {
         afterCommitExecutor.shutdown();
+        try {
+            if (!afterCommitExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
+                log.warn("Outbox afterCommit 线程池 5s 内未完全排空，强制停止，剩余任务由扫表补偿兜底");
+                afterCommitExecutor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            afterCommitExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
 
     /**

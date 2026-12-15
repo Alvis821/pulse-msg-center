@@ -10,7 +10,7 @@
 
 - **多级缓存治理（L1 Caffeine + L2 Redis）**：缓存高频消息模板，落地空值占位防穿透、Redis `SET NX` 互斥锁 + 双检防击穿、随机 TTL 防雪崩、Cache-Aside（先更 DB、再删 L2 后删 L1）与 Fail-Open 容错降级。
 - **责任链前置安检与用户级频控**：利用 Spring IoC 按 `@Order` 自动注入 `List<MessageFilter>`（参数校验与 `${var}` 安全渲染 → 黑名单/敏感词拦截 → **Redis `ZSet` + Lua 原子双阈值滑动窗口频控**），单次请求拦截状态位短路不抛异常、不污染批量循环与频控配额。
-- **Outbox 本地消息表事务闭环**：单 `@Transactional` 事务原子落库 `send_task` + `send_record(INIT)` + `local_message(PENDING)`，通过 `TransactionSynchronizationManager.afterCommit()` 提交有界 `DiscardPolicy` 线程池即时异步发 MQ；配合 `@Scheduled` + Redis 分布式锁 + `LIMIT 100` + 指数退避（`5s → 10s → 20s → 40s`）扫表补偿，杜绝幽灵消息与宕机丢消息。
+- **Outbox 本地消息表事务闭环**：单 `@Transactional` 事务原子落库 `send_task` + `send_record(INIT)` + `local_message(PENDING)`，通过 `TransactionSynchronizationManager.afterCommit()` 提交有界线程池（`8/16`，队列 `4000`，满队列转交扫表并记录 `LongAdder` 降级计数与限频告警）即时异步发 MQ；配合 `@Scheduled(fixedDelay = 1000)` + 15s Redis 分布式锁 + 10s 软超时预算内最多连续 10 批 × `LIMIT 100` 扫表补偿（单批全败立即退避）与指数退避（`5s → 10s → 20s → 40s`），杜绝幽灵消息与宕机丢消息。
 - **RocketMQ 高低优物理隔离与死信自愈**：按模板优先级路由至 `TOPIC_MSG_HIGH`（验证码/系统告警）与 `TOPIC_MSG_NORMAL`（营销/常规通知）独立消费组；消费失败走 `%RETRY%` 阶梯重试，耗尽后进入 `%DLQ%` 由死信消费者自动收口终态 `FAILED(2)` 并落库 `dlq_alert_log`，支持排障后人工一键重放自愈。
 - **JUC 双隔离线程池与动态调参**：显式 7 参数 + 有界 `ArrayBlockingQueue` + 非守护命名 `ThreadFactory`；高优池采用自定义 `CallerRunsPolicy`（含关机抛异常防 `Future.get` 死等）保障低延迟，普通批量池采用 `AbortPolicy` 借 RocketMQ `%RETRY%` 退避削峰；统一 `submit() + Future.get(timeout)` 杜绝内存队列假签收，支持运行期安全顺序热调参、`LongAdder` 分段监控与 `@PreDestroy` 两阶段优雅停机。
 - **消费端三层幂等闭环 + 下游令牌桶限流**：Redis 24h 完成态快判 → Redis 30s 短锁（抢锁失败必抛异常走 `RECONSUME_LATER`，Redis 故障降级 `DEGRADED_LOCK_TOKEN`）→ MySQL 查库二次确认与 `WHERE status=0` 状态机乐观锁；配合单 Key `O(1)` 空间 Hash 令牌桶 Lua 脚本（懒惰计算 + 拒绝不回写）保护下游三方网关。
@@ -18,34 +18,47 @@
 
 ---
 
-## JMeter 压测对比（同机同脚本实测）
+## JMeter 压测与端到端送达实测（明确区分两层口径）
 
-- **压测环境**：单机 Docker（MySQL 8.0 `innodb_flush_log_at_trx_commit=1` + Redis 7.2 + RocketMQ 5.1.4），MockSMS 固定网络延迟 **`50ms`**、故障率 `0%`；脚本 [jmeter/pulse_msg_benchmark.jmx](jmeter/pulse_msg_benchmark.jmx)（动态随机手机号防频控干扰），20 线程预热 5s 后各持续压测 20s。
+> **口径声明（极其重要）**：
+> - **V1 同步直发**在 HTTP 线程内同步等待 50ms MockSMS 返回，测的是**端到端同步送达吞吐**；
+> - **V2 异步削峰**在落完 Outbox 本地事务后立即返回，JMeter 压测断言校验 HTTP 200 且响应体含 `"code":200`，因此下表一中 V2 测的是 **HTTP 异步受理削峰能力**（而非短信实时送达吞吐，也不表示 20s 压测结束瞬间全部短信均已发出）；
+> - 真实下游送达受 `application.yml` 中 SMS 令牌桶（`capacity=200, refill-rate=100.0`）稳态保护，**端到端真实送达能力与零丢失收敛**见下表二。
 
-| 架构方案 | 并发线程数 | 20s 样本数 | 实际 QPS | 平均 RT | P50 | P95 | P99 | Max RT | 错误率 |
+### 1. HTTP 接口受理吞吐与延迟（同机同脚本实测）
+
+- **环境与脚本**：单机 Docker（MySQL 8.0 `innodb_flush_log_at_trx_commit=1` + Redis 7.2 + RocketMQ 5.1.4），MockSMS 延迟 **`50ms`**、故障率 `0%`；脚本 [jmeter/pulse_msg_benchmark.jmx](jmeter/pulse_msg_benchmark.jmx)，20 线程预热 5s 后各持续压测 20s。
+
+| 架构方案与测量口径 | 并发线程数 | 20s 样本数 | 实际 QPS | 平均 RT | P50 | P95 | P99 | Max RT | 受理错误率 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **V1 同步直发基线** | 50 | 7,932 | 396.1 /s | 117.0 ms | 117 ms | 140 ms | 166 ms | 193 ms | 0.00% |
-| **V1 同步直发基线** | 80 | 8,200 | 408.7 /s | 181.1 ms | 186 ms | 225 ms | 254 ms | 314 ms | 0.00% |
-| **V2 异步削峰（默认 HikariCP=10）** | 50 | 17,641 | 882.8 /s | 49.8 ms | 52 ms | 65 ms | 88 ms | 173 ms | 0.00% |
-| **V2 异步削峰（默认 HikariCP=10）** | 80 | 19,151 | 957.1 /s | 73.3 ms | 79 ms | 90 ms | 141 ms | 177 ms | 0.00% |
-| **V2 异步削峰（默认 HikariCP=10）** | 120 | 20,599 | 1,026.8 /s | 102.4 ms | 108 ms | 124 ms | 157 ms | 320 ms | 0.00% |
-| **V2 异步削峰（连接池 + JDBC 调优后）** | 50 | 36,472 | **1,828.8 /s** | **24.0 ms** | 23 ms | 33 ms | **39 ms** | 89 ms | 0.00% |
-| **V2 异步削峰（连接池 + JDBC 调优后）** | 80 | 40,880 | **2,048.4 /s** | **34.3 ms** | 35 ms | 47 ms | **57 ms** | 91 ms | 0.00% |
-| **V2 异步削峰（连接池 + JDBC 调优后）** | 120 | 42,825 | **2,145.3 /s** | **49.1 ms** | 51 ms | 66 ms | **91 ms** | 140 ms | 0.00% |
+| **V1 同步直发（端到端同步送达）** | 50 | 7,932 | 396.1 /s | 117.0 ms | 117 ms | 140 ms | 166 ms | 193 ms | 0.00% |
+| **V1 同步直发（端到端同步送达）** | 80 | 8,200 | 408.7 /s | 181.1 ms | 186 ms | 225 ms | 254 ms | 314 ms | 0.00% |
+| **V2 异步受理（默认 HikariCP=10）** | 50 | 17,641 | 882.8 /s | 49.8 ms | 52 ms | 65 ms | 88 ms | 173 ms | 0.00% |
+| **V2 异步受理（默认 HikariCP=10）** | 80 | 19,151 | 957.1 /s | 73.3 ms | 79 ms | 90 ms | 141 ms | 177 ms | 0.00% |
+| **V2 异步受理（默认 HikariCP=10）** | 120 | 20,599 | 1,026.8 /s | 102.4 ms | 108 ms | 124 ms | 157 ms | 320 ms | 0.00% |
+| **V2 异步受理（HikariCP=40 + JDBC 调优）** | 50 | 36,472 | **1,828.8 /s** | **24.0 ms** | 23 ms | 33 ms | **39 ms** | 89 ms | 0.00% |
+| **V2 异步受理（HikariCP=40 + JDBC 调优）** | 80 | 40,880 | **2,048.4 /s** | **34.3 ms** | 35 ms | 47 ms | **57 ms** | 91 ms | 0.00% |
+| **V2 异步受理（HikariCP=40 + JDBC 调优）** | 120 | 42,825 | **2,145.3 /s** | **49.1 ms** | 51 ms | 66 ms | **91 ms** | 140 ms | 0.00% |
 
-**核心收益（80 并发同口径对比）**：
-- 吞吐量由 `408.7 QPS` 提升至 **`2,048.4 QPS`（5.01×）**，120 并发峰值达 **`2,145.3 QPS`** 且全程 **0 错误**；
-- 平均 RT 由 `181.1 ms` 降至 **`34.3 ms`（-81.1%）**，P99 由 `254 ms` 降至 **`57 ms`（-77.6%）**；
-- 物理隔离实测：将普通池热调至 `2/2`、下游延迟拉至 `450ms` 并突发灌入 30 条营销短信，普通池触发 12 次 `AbortPolicy` 回压并经 `%RETRY%` **30/30 自愈**；同一瞬间的高优验证码走高优池 **`578ms`** 零卡顿送达。
+### 2. V2 端到端真实送达、令牌桶削峰与隔离实测
+
+| 验证场景 | 负载条件 | 受理量 / 受理 QPS | 真实送达结果 | 收敛耗时与关键观测 |
+| :--- | :--- | :---: | :---: | :--- |
+| **低并发端到端全量收敛** | 2 线程持续 `9.93s`，SMS 令牌桶 `200 / 100/s` | `1,756` 条（`176.9 QPS`，Avg `10.8ms`，P99 `19ms`，0 错） | **`1,756 / 1,756`（100% 零丢失）**，MockSMS 实收 `+1,756` | 期间触发 `740` 次令牌桶限流延迟削峰；压测停止后约 `15s` 排空积压，全链路收敛约 **`26s`**，实测送达峰值约 **`118 条/秒`**（符合 `200 突发 + 100/s 稳态` 令牌桶模型） |
+| **高低优物理隔离与回压自愈** | `normal` 池热调至 `2/2`、MockSMS 延迟 `450ms`，突发灌入 30 条营销短信并同时发 1 条高优验证码 | 30 条普通 + 1 条高优 | **30/30 普通 + 1/1 高优全部送达** | 普通池触发 12 次 `AbortPolicy` 拒绝并经 `%RETRY%` 全量自愈；高优验证码走独立 Topic 与高优池 **`578ms`** 零卡顿送达 |
+
+**架构收益与容量边界总结**：
+- **收益**：异步化将上游 HTTP 接口从 50ms 下游阻塞中彻底解耦（80 并发受理峰值达 **`2,048.4 QPS` / P99 `57ms`**，120 并发 **`2,145.3 QPS` / P99 `91ms`**），避免下游三方短信网关限流或抖动引发上游业务雪崩；
+- **边界**：下游 SMS 令牌桶配为 `100 条/秒` 稳态保护，若 20 秒内以 `2,000 QPS` 持续压入 4 万条，压测期间仅能送达约 `2,200` 条，剩余消息会在 RocketMQ 中积压并按稳态速率逐步排空（不能把 `2,048 QPS` 理解为实际短信送达吞吐）；若 MQ 长时间宕机导致海量消息滞留 `local_message`，单机扫表补偿（每轮 10s 预算内最多 10 批 × 100 条）仍会落后于 2,000 QPS 持续写入，生产需配合水平扩容或多分区补偿治理。
 
 ---
 
 ## 真实工程调优与高并发排障实录
 
-1. **调优案例一：V2 异步压测连接池瓶颈定位与调优（`957 → 2,048 QPS`）**
-   - **现象**：V2 剥离下游 50ms 网络耗时后，80 并发 QPS 仅从 50 并发的 `882.8` 微涨至 `957.1`，而平均 RT 随并发线性翻倍（`49.8ms → 73.3ms → 102.4ms`），呈现典型固定并发队列排队特征。
-   - **根因**：Spring Boot 默认 HikariCP 仅 10 个连接，但 V2 受理写库事务、`afterCommitExecutor` 回写 `SENT`、消费者状态机更新三路并发抢占同一连接池，导致大量 Tomcat 线程排队等连接，且未充分触发 InnoDB `innodb_flush_log_at_trx_commit=1` 的组提交（Group Commit）。
-   - **解法与效果**：将 HikariCP 调优至 `minimum-idle=16 / maximum-pool-size=40`、开启 MySQL JDBC 预编译语句缓存与批处理改写（`cachePrepStmts` / `useServerPrepStmts` / `rewriteBatchedStatements`）并扩充 Lettuce 池至 64；80 并发吞吐直接翻倍至 **`2,048.4 QPS`（+114%）**，P99 从 `141ms` 压至 **`57ms`**。
+1. **调优案例一：V2 异步受理连接池瓶颈定位与调优（80 并发 `957.1 → 2,048.4 QPS`）**
+   - **现象**：V2 剥离下游 50ms HTTP 后，50/80/120 并发受理 QPS 仅停留在 `882.8 → 957.1 → 1,026.8`，平均 RT 随并发近似线性增长（`49.8ms → 73.3ms → 102.4ms`），呈现固定并发排队特征。
+   - **根因**：Spring Boot 默认 HikariCP 仅 10 个连接，但 V2 受理写库事务、`afterCommitExecutor` 回写 `SENT`、消费者状态机更新三路并发抢占同一连接池，且连接数过小抑制了 InnoDB `innodb_flush_log_at_trx_commit=1` 的 Redo Log 组提交（Group Commit）效率。
+   - **解法与效果**：将 HikariCP 调优至 `minimum-idle=16 / maximum-pool-size=40`、开启 MySQL JDBC 预编译语句缓存与批处理改写（`cachePrepStmts` / `useServerPrepStmts` / `rewriteBatchedStatements`）并扩充 Lettuce 池至 64；80 并发异步受理吞吐提升至 **`2,048.4 QPS`（+114%）**，P99 从 `141ms` 压至 **`57ms`**。
 
 2. **调优案例二：20 万行 `send_record` 慢 SQL 联合索引优化（`43.4ms → 0.087ms`）**
    - **场景**：运营后台按模板与状态排查近期失败明细：`SELECT id, biz_msg_id, receiver, fail_reason, created_at FROM send_record WHERE template_code = 'AUTH_LOGIN_CODE' AND status = 2 ORDER BY created_at DESC LIMIT 20`。
@@ -66,7 +79,7 @@
 ```bash
 cd docker
 docker compose up -d
-# 返回项目根目录启动应用或运行全量 44 项自动化测试
+# 返回项目根目录启动应用或运行全量 48 项自动化测试
 mvn spring-boot:run
 ```
 
@@ -86,7 +99,9 @@ docker compose -f docker-compose.yml -f docker-compose.full.yml up -d --build
 
 ---
 
-## 核心 API 一览
+## 核心 API 与响应规范
+
+- **统一响应与状态码规范**：成功返回真实 HTTP `200` + `{"code": 200, "message": "ok", "data": ...}`；异常由 `GlobalExceptionHandler` 通过 `ResponseEntity` 返回**真实 HTTP 状态码**（`400` 参数错误 / `404` 不存在 / `409` 唯一键或乐观锁冲突 / `500` 未预期系统异常）并同步携带对应 `Result.code`，`MockSmsController` 故障注入返回真实 HTTP `503`，确保网关、监控与压测工具准确识别错误。
 
 | 模块 | 方法与路径 | 说明 |
 | :--- | :--- | :--- |
