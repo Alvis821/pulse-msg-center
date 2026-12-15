@@ -8,12 +8,12 @@
 
 ## 核心技术亮点
 
-- **多级缓存治理（L1 Caffeine + L2 Redis）**：缓存高频消息模板，落地空值占位防穿透、Redis `SET NX` 互斥锁 + 双检防击穿、随机 TTL 防雪崩、Cache-Aside（先更 DB、再删 L2 后删 L1）与 Fail-Open 容错降级。
-- **责任链前置安检与用户级频控**：利用 Spring IoC 按 `@Order` 自动注入 `List<MessageFilter>`（参数校验与 `${var}` 安全渲染 → 黑名单/敏感词拦截 → **Redis `ZSet` + Lua 原子双阈值滑动窗口频控**），单次请求拦截状态位短路不抛异常、不污染批量循环与频控配额。
+- **多级缓存治理（L1 Caffeine + L2 Redis）**：缓存高频消息模板，落地空值占位防穿透、Redis `SET NX` 互斥锁 + 双检防击穿、随机 TTL 防雪崩、Cache-Aside（先更 DB、再删 L2 后删 L1）、**模板编码统一大写归一化**（防止 MySQL `ai_ci` 大小写不敏感匹配与缓存键大小写敏感分裂导致停用模板脏读）与 Fail-Open 容错降级。
+- **责任链前置安检与用户级频控**：利用 Spring IoC 按 `@Order` 自动注入 `List<MessageFilter>`（参数校验与 `${var}` 安全渲染 → 黑名单/敏感词拦截 → **Redis `ZSet` + Lua 原子双阈值滑动窗口频控**），单次请求拦截状态位短路不抛异常、不污染批量循环与频控配额；当后续 DB 事务回滚（如 `biz_msg_id` 唯一键冲突）时按 `member` 尽力执行 `ZREM` 回补已扣减配额。
 - **Outbox 本地消息表事务闭环**：单 `@Transactional` 事务原子落库 `send_task` + `send_record(INIT)` + `local_message(PENDING)`，通过 `TransactionSynchronizationManager.afterCommit()` 提交有界线程池（`8/16`，队列 `4000`，队列满时转交扫表补偿、通过 `LongAdder` 记录降级计数并暴露于 `GET /api/monitor/outbox`，配合 5s CAS 时间窗限频 `warn` 日志）即时异步发 MQ；后台 `@Scheduled(fixedDelay = 1000)` 抢占 30s Redis 分布式锁（大于 `10s` 软超时预算 + 单次 `syncSend` 最坏 `9s` 阻塞耗时），在预算内最多连扫 10 批 × `LIMIT 100`（单批全败立即退避），对失败消息按指数退避（`5s → 10s → 20s → 40s`）最多重试 5 次，超限置为 `DEAD(2)` 并打 `error` 告警等待人工介入。
 - **RocketMQ 高低优物理隔离与死信自愈**：按模板优先级路由至 `TOPIC_MSG_HIGH`（验证码/系统告警，`consumeThreadNumber=32`）与 `TOPIC_MSG_NORMAL`（营销/常规通知，`consumeThreadNumber=32`）独立消费组；消费失败走 `%RETRY%` 阶梯重试，耗尽后进入 `%DLQ%` 由死信消费者自动收口终态 `FAILED(2)` 并落库 `dlq_alert_log`，支持排障后人工一键重放自愈。
 - **JUC 双隔离线程池与动态调参**：显式 7 参数 + 有界 `ArrayBlockingQueue` + 非守护命名 `ThreadFactory`；高优池（`core=8, max=16, queue=8`，总槽位 `24 < 32`）采用自定义 `CallerRunsPolicy`（含关机抛异常防 `Future.get` 死等）保障低延迟，普通批量池（`core=4, max=8, queue=16`，总槽位 `24 < 32`）采用 `AbortPolicy` 借 RocketMQ `%RETRY%` 退避削峰；统一 `submit() + Future.get(timeout)` 避免异步扔进内存队列即提前 ACK 造成的重启丢消息，支持运行期安全顺序热调参、`LongAdder` 分段监控与 `@PreDestroy` 两阶段优雅停机。
-- **消费端三层幂等闭环 + 下游令牌桶限流**：Redis 24h 完成态快判 → Redis 30s 短锁（抢锁失败抛异常走 `RECONSUME_LATER`，Redis 故障降级 `DEGRADED_LOCK_TOKEN`）→ MySQL 查库二次确认与 `WHERE status=0` 状态机乐观锁；配合单 Key `O(1)` 空间 Hash 令牌桶 Lua 脚本（懒惰计算 + 拒绝不回写）保护下游三方网关。
+- **消费端三层幂等闭环 + 下游令牌桶限流**：Redis 24h 完成态快判 → Redis 30s 短锁（抢锁失败抛异常走 `RECONSUME_LATER`，Redis 故障降级 `DEGRADED_LOCK_TOKEN`）→ MySQL 查库二次确认与短编程式事务原子回写 `send_record(WHERE status=0)` + `send_task.success_count`；配合单 Key `O(1)` 空间 Hash 令牌桶 Lua 脚本（懒惰计算 + 单调推进 `last_refill_ms` 防时钟回拨多发令牌 + 拒绝不回写）保护下游三方网关；`MockSmsController` 侧另按透传的 `bizMsgId` 维护成功回执幂等缓存，模拟真实三方网关应对跨网读超时未知态。
 - **策略 + 工厂多渠道路由与连接池复用**：Spring IoC 注入 `List<ChannelSender>` 装配至 `EnumMap` + `Collections.unmodifiableMap` 安全发布与启动期 Fail-Fast（V1 同步开关与 V2 异步消费共用同一策略工厂）；下游 HTTP 客户端采用 JDK 21 原生 `HttpClient`（`JdkClientHttpRequestFactory`）复用长连接池，接入 Mock 短信压测网关、真实邮件（JavaMail SMTP）及钉钉/飞书 Webhook（自动解析 HTTP 200 响应体内非 0 业务码防假成功）。
 
 ---
@@ -56,6 +56,7 @@
 - **边界 1（下游稳态吞吐、重试窗口与积压去向）**：下游 SMS 令牌桶配为 `100 条/秒` 稳态保护，且消费端 `maxReconsumeTimes = 3`（阶梯重试总窗口约 `100s`）。低并发 2 线程（`174.6 QPS`、10s 压入 `1,736` 条）停压后积压仅约 `9.1s`（远小于 `100s` 重试窗口），因此全部自动收敛送达，**但该结论不能外推到持续 `1,700+ QPS`**：若 20s 持续压入 3.4 万+ 条，压测期间仅能送达约 `2,200` 条，按 `100/s` 完全排空需 `300s+`——除部分任务在 `afterCommitExecutor` 队列满时先滞留于 MySQL `local_message(PENDING)` 外（压测实测 `afterCommitDroppedCount` 可通过 `/api/monitor/outbox` 观测），其余消息会在 RocketMQ 与 `%RETRY%` 之间反复触发令牌桶拒绝，超过约 `100s` 重试窗口后耗尽 `maxReconsumeTimes = 3` 进入 `%DLQ%` 并被标记为 `FAILED(2)` 待人工重放（切勿把受理 QPS 说成真实短信送达吞吐；若业务需要超高突发自动排空，需调高重试容忍次数、改用更长延迟档位或在消费拉取侧限速）。
 - **边界 2（`local_message` `DEAD(2)` 终态）**：RocketMQ 持续不可用超过约 75～85 秒（5 次指数退避耗尽）时，`local_message` 会置为 `DEAD(2)` 并停止自动扫表、打印 `error` 告警，防止坏数据长期霸占扫表配额；目前仅对消费侧 `%DLQ%` 实现了告警查询与一键重放，生产版本还需补齐 `local_message` `DEAD` 记录的告警查询与人工重放接口。
 - **边界 3（单机扫表与锁续期）**：当前单机扫表锁 TTL 为 `30s`（大于 `10s` 软超时预算 + 单次 `syncSend` 最坏 `9s` 耗时），可显著降低普通超时导致的锁过期并发重扫；但极端长时间 JVM GC STW 仍依赖消费端三层幂等兜底，且若 MQ 长时间宕机叠加持续千级 QPS 写入，单机扫表仍会滞后，生产多实例可升级 Redisson 看门狗续期/分片扫表。
+- **边界 4（`CallerRunsPolicy` 超时机制与跨网读超时未知态）**：高优池触发 `CallerRunsPolicy` 时，JDK `ThreadPoolExecutor.submit()` 会在调用线程同步跑完任务才返回 `Future`，因此外层 `Future.get(10s)` 无法中断同步回退任务，防下游假死依赖 `HttpClientConfig` 的 2s 连接超时 / 3s 读超时；此外跨网 HTTP 读超时未知态无法仅靠消费端本地锁解决，需要下游网关按透传的 `bizMsgId` 做幂等防重（本项目 `MockSmsController` 已模拟该下游幂等契约）。
 
 ---
 
@@ -90,7 +91,7 @@
 ```bash
 cd docker
 docker compose up -d
-# 返回项目根目录启动应用或运行全量 52 项自动化测试
+# 返回项目根目录启动应用或运行全量 57 项自动化测试
 mvn spring-boot:run
 ```
 

@@ -64,24 +64,27 @@ public class RedisLuaRateLimiter {
      * @return 频控判定结果（放行 / 短窗口超限 / 24h 日上限超限）
      */
     public UserRateLimitResult tryAcquireUserQuota(String templateCode, String receiver, RateLimitRule rule) {
-        return tryAcquireUserQuota(templateCode, receiver, rule, DEFAULT_DAILY_WINDOW_MS);
+        return tryAcquireUserQuota(templateCode, receiver, rule, DEFAULT_DAILY_WINDOW_MS, null);
+    }
+
+    /**
+     * 使用指定唯一成员 ID 与默认 24 小时日窗口获取用户频控配额（便于 DB 事务回滚时按 member 精准回补 ZREM）。
+     *
+     * @param templateCode 模板编码
+     * @param receiver     接收人标识
+     * @param rule         模板频控规则
+     * @param customMember 调用方预生成的唯一 ZSet 成员 ID
+     * @return 频控判定结果
+     */
+    public UserRateLimitResult tryAcquireUserQuota(String templateCode,
+                                                   String receiver,
+                                                   RateLimitRule rule,
+                                                   String customMember) {
+        return tryAcquireUserQuota(templateCode, receiver, rule, DEFAULT_DAILY_WINDOW_MS, customMember);
     }
 
     /**
      * 执行 Redis ZSet + Lua 原子滑动窗口脚本，校验用户频控并扣减配额。
-     *
-     * <p>主要处理流程：
-     * 1. 参数防御：若 templateCode/receiver 为空，或 rule 为 null / !rule.isEffective()，直接返回 ALLOWED；
-     * 2. 组装 Redis Key（USER_KEY_PREFIX + templateCode + ":" + receiver）与脚本 6 个字符串参数：
-     *    a. nowMs = System.currentTimeMillis()；
-     *    b. windowMs = (rule.getWindowSec() != null && rule.getWindowSec() > 0) ? rule.getWindowSec() * 1000L : 0L；
-     *    c. maxCount = (rule.getMaxCount() != null && rule.getMaxCount() > 0) ? rule.getMaxCount() : 0；
-     *    d. dailyMax = (rule.getDailyMax() != null && rule.getDailyMax() > 0) ? rule.getDailyMax() : 0；
-     *    e. member = nowMs + ":" + UUID.randomUUID()（防同一毫秒并发请求被 ZADD 同值覆盖）；
-     *    f. dailyWindowMs（传入值）；
-     * 3. 通过 stringRedisTemplate.execute(userSlidingWindowScript, Collections.singletonList(key), ...) 执行 Lua 脚本；
-     * 4. 调用 UserRateLimitResult.fromScriptResult(res) 转换返回结果；
-     * 5. 若 Redis 异常，打印 warn 日志并按 Fail-Open 策略返回 ALLOWED（避免 Redis 抖动拖垮整个发送主链路）。
      *
      * @param templateCode  模板编码
      * @param receiver      接收人标识
@@ -93,6 +96,31 @@ public class RedisLuaRateLimiter {
                                                    String receiver,
                                                    RateLimitRule rule,
                                                    long dailyWindowMs) {
+        return tryAcquireUserQuota(templateCode, receiver, rule, dailyWindowMs, null);
+    }
+
+    /**
+     * 执行 Redis ZSet + Lua 原子滑动窗口脚本，校验用户频控并扣减配额。
+     *
+     * <p>主要处理流程：
+     * 1. 参数防御：若 templateCode/receiver 为空，或 rule 为 null / !rule.isEffective()，直接返回 ALLOWED；
+     * 2. 组装 Redis Key（USER_KEY_PREFIX + templateCode + ":" + receiver）与脚本 6 个字符串参数；
+     * 3. 优先采用 customMember，为空时生成 nowMs + ":" + UUID（防同毫秒并发覆盖）；
+     * 4. 通过 stringRedisTemplate.execute 执行 Lua 脚本并映射为强类型枚举；
+     * 5. 若 Redis 异常，打印 warn 日志并按 Fail-Open 策略返回 ALLOWED。
+     *
+     * @param templateCode  模板编码
+     * @param receiver      接收人标识
+     * @param rule          模板频控规则
+     * @param dailyWindowMs 日上限窗口时长（毫秒）
+     * @param customMember  可选唯一 ZSet 成员 ID（为空自动生成）
+     * @return 频控判定结果
+     */
+    public UserRateLimitResult tryAcquireUserQuota(String templateCode,
+                                                   String receiver,
+                                                   RateLimitRule rule,
+                                                   long dailyWindowMs,
+                                                   String customMember) {
         // 1. 空参或未启用任何有效频控阈值时，直接放行
         if (templateCode == null || templateCode.isBlank()
                 || receiver == null
@@ -110,7 +138,7 @@ public class RedisLuaRateLimiter {
                 ? rule.getMaxCount() : 0;
         int dailyMax = (rule.getDailyMax() != null && rule.getDailyMax() > 0)
                 ? rule.getDailyMax() : 0;
-        String member = nowMs + ":" + UUID.randomUUID();
+        String member = StringUtils.hasText(customMember) ? customMember : (nowMs + ":" + UUID.randomUUID());
         String key = USER_KEY_PREFIX + templateCode + ":" + receiver;
 
         // 3. 执行单 Key + 单 Lua 原子双阈值脚本，并将返回码映射为强类型枚举
@@ -131,6 +159,30 @@ public class RedisLuaRateLimiter {
             log.warn("用户频控 Redis 执行异常，按 Fail-Open 放行。key={}, templateCode={}, receiver={}",
                     key, templateCode, receiver, e);
             return UserRateLimitResult.ALLOWED;
+        }
+    }
+
+    /**
+     * 当数据库事务回滚（如唯一键冲突或持久化异常）时，按唯一 member 尽力回补之前扣减的 Redis 滑动窗口配额。
+     *
+     * <p>采用 best-effort 补偿：异常仅打 warn 日志，绝不掩盖外层真实业务/数据库异常。
+     *
+     * @param templateCode 模板编码
+     * @param receiver     接收人标识
+     * @param member       扣减配额时写入 ZSet 的唯一成员 ID
+     */
+    public void releaseUserQuota(String templateCode, String receiver, String member) {
+        if (!StringUtils.hasText(templateCode)
+                || !StringUtils.hasText(receiver)
+                || !StringUtils.hasText(member)) {
+            return;
+        }
+        String key = USER_KEY_PREFIX + templateCode + ":" + receiver;
+        try {
+            stringRedisTemplate.opsForZSet().remove(key, member);
+        } catch (Exception e) {
+            log.warn("回补用户频控配额 ZREM 异常（忽略不覆盖主异常）, key={}, member={}, err={}",
+                    key, member, e.getMessage());
         }
     }
 
@@ -169,7 +221,27 @@ public class RedisLuaRateLimiter {
                                           double refillRate,
                                           int requested,
                                           long ttlMs) {
-        if(!StringUtils.hasText(channelTag)
+        return tryAcquireChannelTokenAt(channelTag, capacity, refillRate, requested, ttlMs, System.currentTimeMillis());
+    }
+
+    /**
+     * 指定时间戳执行下游渠道令牌桶脚本（供生产方法委托及单测确定性验证时钟回拨场景）。
+     *
+     * @param channelTag 渠道标识
+     * @param capacity   桶最大容量
+     * @param refillRate 每秒补充速率
+     * @param requested  本次申请令牌数
+     * @param ttlMs      空闲过期时长（毫秒）
+     * @param nowMs      当前毫秒时间戳
+     * @return 拿到令牌返回 true，触发限流返回 false
+     */
+    boolean tryAcquireChannelTokenAt(String channelTag,
+                                     int capacity,
+                                     double refillRate,
+                                     int requested,
+                                     long ttlMs,
+                                     long nowMs) {
+        if (!StringUtils.hasText(channelTag)
                 || capacity <= 0
                 || refillRate <= 0
                 || requested <= 0) return true;
@@ -177,7 +249,7 @@ public class RedisLuaRateLimiter {
         String[] args = new String[]{
                 String.valueOf(capacity),
                 String.valueOf(refillRate),
-                String.valueOf(System.currentTimeMillis()),
+                String.valueOf(nowMs),
                 String.valueOf(requested),
                 String.valueOf(ttlMs)
         };

@@ -17,6 +17,8 @@ import org.springframework.beans.BeanUtils;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
+import java.util.Locale;
+
 @Service
 @RequiredArgsConstructor
 public class TemplateServiceImpl implements TemplateService {
@@ -50,9 +52,12 @@ public class TemplateServiceImpl implements TemplateService {
         // 1. 若传了频控规则，先校验它是不是合法 JSON
         validRateLimitRule(req.getRateLimitRule());
 
-        // 2. DTO 转 Entity，补上业务默认值
+        // 2. DTO 转 Entity，归一化模板编码为大写并补上业务默认值
         MsgTemplate entity = new MsgTemplate();
         BeanUtils.copyProperties(req, entity);
+        if (StringUtils.hasText(entity.getTemplateCode())) {
+            entity.setTemplateCode(entity.getTemplateCode().trim().toUpperCase(Locale.ROOT));
+        }
         if (entity.getTitleTemplate() == null) {
             entity.setTitleTemplate("");
         }
@@ -171,8 +176,8 @@ public class TemplateServiceImpl implements TemplateService {
         if (rows == 0) {
             throw new BizException(409, "模板被并发修改，请重试");
         }
-        // 4. Cache-Aside：先更 DB 再删缓存，直接查 DB 返回最新值（缓存由下次读请求懒加载重建）
-        templateCacheService.evict(templateCode);
+        // 4. Cache-Aside：先更 DB 再删缓存（使用库中规范编码并经缓存层归一化，防大小写残留）
+        templateCacheService.evict(old.getTemplateCode());
         return msgTemplateMapper.selectById(old.getId());
     }
 

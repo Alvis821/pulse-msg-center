@@ -133,4 +133,16 @@ class ChannelTokenBucketTest {
         assertTrue(rateLimiter.tryAcquireChannelToken("SMS", 10, 0.0, 1, 30_000L));
         assertTrue(rateLimiter.tryAcquireChannelToken("SMS", 10, 5.0, 0, 30_000L));
     }
+
+    @Test
+    void testClockRollbackMustNotMintExtraTokens() {
+        String tag = uniqueChannelTag("CLOCK_BACK");
+        // 复现时钟回拨场景：容量 2、速率 1/s；t=2000 放行第 1 次 -> t=1000(回拨) 放行第 2 次 -> t=2000 不应凭空多补令牌，第 3 次必须拒绝
+        assertTrue(rateLimiter.tryAcquireChannelTokenAt(tag, 2, 1.0, 1, 30_000L, 2000L));
+        assertTrue(rateLimiter.tryAcquireChannelTokenAt(tag, 2, 1.0, 1, 30_000L, 1000L));
+        assertFalse(rateLimiter.tryAcquireChannelTokenAt(tag, 2, 1.0, 1, 30_000L, 2000L),
+                "时钟回拨不得将 last_refill_ms 改小，容量 2 的桶绝不能放行第 3 次");
+        // 真正推进到 t=3000（满 1 秒）才补充 1 个令牌放行
+        assertTrue(rateLimiter.tryAcquireChannelTokenAt(tag, 2, 1.0, 1, 30_000L, 3000L));
+    }
 }

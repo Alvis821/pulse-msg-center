@@ -1,5 +1,7 @@
 package com.pulsemsg.controller;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.pulsemsg.common.Result;
 import com.pulsemsg.dto.MockSmsConfigReq;
 import com.pulsemsg.dto.MockSmsSendReq;
@@ -9,12 +11,14 @@ import jakarta.validation.Valid;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -48,6 +52,18 @@ public class MockSmsController {
     /** 累计发送失败数 */
     private final LongAdder failCount = new LongAdder();
 
+    /** 累计下游幂等去重命中数（相同 bizMsgId 重试直接返原回执，不重复发短信） */
+    private final LongAdder idempotentHitCount = new LongAdder();
+
+    /**
+     * 下游网关按 bizMsgId 幂等回执缓存（仅缓存 HTTP 200 成功回执，不缓存 503 失败），
+     * 模拟真实三方网关（如短信 OutId / 支付 out_trade_no）解决跨网 HTTP 读超时未知态引发的重试双发。
+     */
+    private final Cache<String, Map<String, Object>> sentReceiptCache = Caffeine.newBuilder()
+            .maximumSize(100_000)
+            .expireAfterWrite(Duration.ofHours(1))
+            .build();
+
     /**
      * 模拟发送短信（POST /mock/sms/send）。
      *
@@ -66,8 +82,18 @@ public class MockSmsController {
     @Operation(summary = "模拟发送短信")
     public ResponseEntity<Result<Map<String, Object>>> send(@Valid @RequestBody MockSmsSendReq req) {
 
-        // 1. 总请求数 +1，并读取 volatile 配置快照，避免方法执行期间配置变更导致前后不一致
+        // 1. 总请求数 +1，先按 bizMsgId 检查下游幂等回执缓存（解决客户端读超时重投导致的跨网重复发送）
         totalCount.increment();
+        String bizMsgId = req.getBizMsgId();
+        if (StringUtils.hasText(bizMsgId)) {
+            Map<String, Object> existingReceipt = sentReceiptCache.getIfPresent(bizMsgId);
+            if (existingReceipt != null) {
+                idempotentHitCount.increment();
+                log.debug("Mock SMS idempotent hit: bizMsgId={}, providerMsgId={}",
+                        bizMsgId, existingReceipt.get("providerMsgId"));
+                return ResponseEntity.ok(Result.ok(existingReceipt));
+            }
+        }
         long currentDelay = this.delayMs;
         double currentFailRate = this.failRate;
 
@@ -93,17 +119,25 @@ public class MockSmsController {
                     .body(Result.fail(503, "Mock 短信网关模拟故障"));
         }
 
-        // 4. 模拟发送成功（高并发压测下成功日志用 debug，避免同步打 info 日志把吞吐拖垮）
-        successCount.increment();
+        // 4. 模拟发送成功：仅对成功回执按 bizMsgId 原子写入幂等表（putIfAbsent 防并发重入双计数）
         String providerMsgId = "MOCK-" + UUID.randomUUID().toString().substring(0, 8);
-        log.debug("Mock SMS sent: bizMsgId={}, phone={}, providerMsgId={}",
-                req.getBizMsgId(), req.getPhone(), providerMsgId);
-
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("bizMsgId", req.getBizMsgId());
+        data.put("bizMsgId", bizMsgId);
         data.put("phone", req.getPhone());
         data.put("delayMs", currentDelay);
         data.put("providerMsgId", providerMsgId);
+
+        if (StringUtils.hasText(bizMsgId)) {
+            Map<String, Object> previous = sentReceiptCache.asMap().putIfAbsent(bizMsgId, data);
+            if (previous != null) {
+                idempotentHitCount.increment();
+                return ResponseEntity.ok(Result.ok(previous));
+            }
+        }
+
+        successCount.increment();
+        log.debug("Mock SMS sent: bizMsgId={}, phone={}, providerMsgId={}",
+                bizMsgId, req.getPhone(), providerMsgId);
         return ResponseEntity.ok(Result.ok(data));
     }
 
@@ -152,6 +186,7 @@ public class MockSmsController {
         long total = totalCount.sum();
         long success = successCount.sum();
         long fail = failCount.sum();
+        long idempotentHits = idempotentHitCount.sum();
         double actualFailRate = total > 0 ? (double) fail / total : 0.0;
 
         // 2. 组装配置与实时统计指标返回
@@ -161,6 +196,7 @@ public class MockSmsController {
         data.put("totalCount", total);
         data.put("successCount", success);
         data.put("failCount", fail);
+        data.put("idempotentHitCount", idempotentHits);
         data.put("actualFailRate", actualFailRate);
         return Result.ok(data);
     }

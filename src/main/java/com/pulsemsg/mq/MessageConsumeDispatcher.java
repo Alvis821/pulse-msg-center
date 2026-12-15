@@ -15,6 +15,7 @@ import com.pulsemsg.ratelimit.RedisLuaRateLimiter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
 
@@ -39,6 +40,7 @@ public class MessageConsumeDispatcher {
     private final RedisLuaRateLimiter redisLuaRateLimiter;
     private final ChannelRateLimitProperties channelRateLimitProperties;
     private final ChannelSenderFactory channelSenderFactory;
+    private final TransactionTemplate transactionTemplate;
 
     /**
      * 执行单条 MQ 消息的三层幂等校验、下游令牌桶限流、真实投递与状态机流转。
@@ -134,22 +136,25 @@ public class MessageConsumeDispatcher {
                 throw new RuntimeException("消息消费失败，触发 RocketMQ 阶梯重试，bizMsgId=" + bizMsgId, e);
             }
 
-            // 4. 发送成功：执行状态机乐观条件更新（WHERE biz_msg_id=? AND status=0），命中才原子递增主任务成功数
-            LambdaUpdateWrapper<SendRecord> successWrapper = Wrappers.<SendRecord>lambdaUpdate()
-                    .eq(SendRecord::getBizMsgId, bizMsgId)
-                    .eq(SendRecord::getStatus, RecordStatus.INIT.getCode())
-                    .set(SendRecord::getStatus, RecordStatus.SUCCESS.getCode())
-                    .set(SendRecord::getSentAt, LocalDateTime.now())
-                    .set(SendRecord::getFailReason, "");
-            int rows = sendRecordMapper.update(null, successWrapper);
-            if (rows > 0) {
-                if (payload.getTaskId() != null) {
-                    sendTaskMapper.incrementSuccessCount(payload.getTaskId());
+            // 4. 发送成功：仅将“更新明细 SUCCESS(1) + 递增主任务成功数”收口在一个短编程式事务内（绝不把外部 HTTP 调用包进事务），
+            //    保证两张表状态原子一致，避免在两句 SQL 之间宕机导致明细成功但主任务计数少 1
+            transactionTemplate.executeWithoutResult(txStatus -> {
+                LambdaUpdateWrapper<SendRecord> successWrapper = Wrappers.<SendRecord>lambdaUpdate()
+                        .eq(SendRecord::getBizMsgId, bizMsgId)
+                        .eq(SendRecord::getStatus, RecordStatus.INIT.getCode())
+                        .set(SendRecord::getStatus, RecordStatus.SUCCESS.getCode())
+                        .set(SendRecord::getSentAt, LocalDateTime.now())
+                        .set(SendRecord::getFailReason, "");
+                int rows = sendRecordMapper.update(null, successWrapper);
+                if (rows > 0) {
+                    if (payload.getTaskId() != null) {
+                        sendTaskMapper.incrementSuccessCount(payload.getTaskId());
+                    }
+                    log.debug("[{}] 消息消费发送成功，bizMsgId={}, taskId={}", lane, bizMsgId, payload.getTaskId());
+                } else {
+                    log.warn("[{}] 状态机乐观更新未命中（可能已被并发消费完成），bizMsgId={}", lane, bizMsgId);
                 }
-                log.debug("[{}] 消息消费发送成功，bizMsgId={}, taskId={}", lane, bizMsgId, payload.getTaskId());
-            } else {
-                log.warn("[{}] 状态机乐观更新未命中（可能已被并发消费完成），bizMsgId={}", lane, bizMsgId);
-            }
+            });
             idempotencyGuard.markDone(bizMsgId);
         } finally {
             idempotencyGuard.unlockSafely(bizMsgId, lockToken);

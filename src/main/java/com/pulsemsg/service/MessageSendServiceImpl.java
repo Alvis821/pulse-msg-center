@@ -19,6 +19,7 @@ import com.pulsemsg.mapper.SendRecordMapper;
 import com.pulsemsg.mapper.SendTaskMapper;
 import com.pulsemsg.mq.MqMessagePayload;
 import com.pulsemsg.outbox.OutboxMessageService;
+import com.pulsemsg.ratelimit.RedisLuaRateLimiter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -50,6 +51,7 @@ public class MessageSendServiceImpl implements MessageSendService {
     private final SendRecordMapper sendRecordMapper;
     private final OutboxMessageService outboxMessageService;
     private final ChannelSenderFactory channelSenderFactory;
+    private final RedisLuaRateLimiter redisLuaRateLimiter;
 
     @Value("${pulse.send.async-enabled:true}")
     private boolean asyncEnabled;
@@ -94,10 +96,12 @@ public class MessageSendServiceImpl implements MessageSendService {
         sendTaskMapper.insert(task);
 
         // 3. 构造上下文，过责任链（参数校验渲染 -> 黑名单/敏感词 -> Redis ZSet+Lua 频控）
+        String rateLimitMember = System.currentTimeMillis() + ":" + UUID.randomUUID();
         FilterContext ctx = FilterContext.builder()
                 .template(template)
                 .receiver(req.getReceiver())
                 .params(req.getParams())
+                .rateLimitMember(rateLimitMember)
                 .build();
         filterChainExecutor.execute(ctx);
 
@@ -127,10 +131,17 @@ public class MessageSendServiceImpl implements MessageSendService {
             sendRecordMapper.insert(record);
             blockedCount = 1;
         } else {
-            // 4.b 校验放行：先按 INIT(0) 落库，再同步直发下游并更新最终状态
+            // 4.b 校验放行：先按 INIT(0) 落库（若唯一键冲突或写库失败则回补 Redis 频控额度），再同步直发下游并更新最终状态
             record.setStatus(RecordStatus.INIT.getCode());
             record.setFailReason("");
-            sendRecordMapper.insert(record);
+            try {
+                sendRecordMapper.insert(record);
+            } catch (RuntimeException e) {
+                if (ctx.isRateLimitAcquired()) {
+                    redisLuaRateLimiter.releaseUserQuota(template.getTemplateCode(), req.getReceiver(), ctx.getRateLimitMember());
+                }
+                throw e;
+            }
             boolean ok = dispatchSyncV1(record);
             if (ok) {
                 successCount = 1;
@@ -221,12 +232,15 @@ public class MessageSendServiceImpl implements MessageSendService {
             record.setRetryCount(0);
             record.setFailReason("");
 
+            FilterContext ctx = null;
             try {
-                // 2.a 构造上下文并过责任链
-                FilterContext ctx = FilterContext.builder()
+                // 2.a 构造上下文并过责任链（预生成唯一 member，以便写库失败时回补频控额度）
+                String rateLimitMember = System.currentTimeMillis() + ":" + UUID.randomUUID();
+                ctx = FilterContext.builder()
                         .template(template)
                         .receiver(receiver)
                         .params(req.getParams())
+                        .rateLimitMember(rateLimitMember)
                         .build();
                 filterChainExecutor.execute(ctx);
 
@@ -251,7 +265,10 @@ public class MessageSendServiceImpl implements MessageSendService {
                     }
                 }
             } catch (Exception e) {
-                // 单条异常兜底：不中断整批；若尚未落库则 insert，已落库则 updateById（防重复 insert 触发唯一键冲突）
+                // 单条异常兜底：若尚未落库且已扣频控额度，先尽力回补 Redis ZSet 配额，再写失败状态不中断整批
+                if (record.getId() == null && ctx != null && ctx.isRateLimitAcquired()) {
+                    redisLuaRateLimiter.releaseUserQuota(template.getTemplateCode(), receiver, ctx.getRateLimitMember());
+                }
                 log.warn("批量发送单条异常, taskNo={}, receiver={}, err={}", taskNo, receiver, e.getMessage());
                 record.setStatus(RecordStatus.FAILED.getCode());
                 record.setFailReason(truncateReason("send error: " + e.getMessage()));
@@ -414,17 +431,23 @@ public class MessageSendServiceImpl implements MessageSendService {
         int totalCount = receivers.size();
         List<SendRecord> allRecords = new ArrayList<>(totalCount);
         List<SendRecord> passedRecords = new ArrayList<>(totalCount);
+        List<String[]> acquiredQuotas = new ArrayList<>(totalCount);
         int blockedCount = 0;
 
-        // 1. 逐条过前置责任链安检，按拦截/放行分流组装明细记录
+        // 1. 逐条过前置责任链安检，按拦截/放行分流组装明细记录（记录已扣减的 Redis 频控 member 以便事务回滚补偿）
         for (int i = 0; i < totalCount; i++) {
             String receiver = receivers.get(i);
+            String rateLimitMember = System.currentTimeMillis() + ":" + UUID.randomUUID();
             FilterContext ctx = FilterContext.builder()
                     .template(template)
                     .receiver(receiver)
                     .params(params)
+                    .rateLimitMember(rateLimitMember)
                     .build();
             filterChainExecutor.execute(ctx);
+            if (ctx.isRateLimitAcquired()) {
+                acquiredQuotas.add(new String[]{receiver, rateLimitMember});
+            }
 
             String bizMsgId = (i == 0 && StringUtils.hasText(customBizMsgId))
                     ? customBizMsgId.trim()
@@ -463,8 +486,13 @@ public class MessageSendServiceImpl implements MessageSendService {
         task.setStatus(passedRecords.isEmpty() ? 3 : 1);
         task.setCreatedBy(StringUtils.hasText(createdBy) ? createdBy : "system");
 
-        // 3. 单事务写三张表并在 afterCommit 后异步投递 RocketMQ（彻底剥离下游 50ms 网络 RT）
-        outboxMessageService.saveAndScheduleDispatch(task, allRecords, passedRecords);
+        // 3. 单事务写三张表并在 afterCommit 后异步投递 RocketMQ；若 DB 事务回滚，尽力 ZREM 回补已扣减的 Redis 频控额度
+        try {
+            outboxMessageService.saveAndScheduleDispatch(task, allRecords, passedRecords);
+        } catch (RuntimeException e) {
+            rollbackAcquiredQuotas(template.getTemplateCode(), acquiredQuotas);
+            throw e;
+        }
 
         // 4. 组装毫秒级受理回执返回调用方
         List<MessageSendResp.RecordResult> results = new ArrayList<>(totalCount);
@@ -486,6 +514,21 @@ public class MessageSendServiceImpl implements MessageSendService {
                 .blockedCount(blockedCount)
                 .results(results)
                 .build();
+    }
+
+    /**
+     * 当 Outbox 写库事务回滚时，按记录的 (receiver, rateLimitMember) 逐条尽力回补 Redis 用户频控配额。
+     *
+     * @param templateCode   模板编码
+     * @param acquiredQuotas 本次前置责任链已扣减配额的接收人与成员 ID 列表
+     */
+    private void rollbackAcquiredQuotas(String templateCode, List<String[]> acquiredQuotas) {
+        if (acquiredQuotas == null || acquiredQuotas.isEmpty()) {
+            return;
+        }
+        for (String[] pair : acquiredQuotas) {
+            redisLuaRateLimiter.releaseUserQuota(templateCode, pair[0], pair[1]);
+        }
     }
 
     private String truncateReason(String reason) {

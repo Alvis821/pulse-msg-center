@@ -9,6 +9,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
+import org.springframework.util.StringUtils;
 
 /**
  * 责任链节点 3：用户防骚扰滑动窗口频控过滤器（@Order(30)）。
@@ -63,13 +64,18 @@ public class UserRateLimitFilter implements MessageFilter {
             return;
         }
 
-        // 3. 执行 Redis ZSet + Lua 原子滑动窗口双阈值校验
-        UserRateLimitResult result = redisLuaRateLimiter.tryAcquireUserQuota(
-                template.getTemplateCode(), context.getReceiver(), rule);
+        // 3. 执行 Redis ZSet + Lua 原子滑动窗口双阈值校验（若上下文携带唯一 member 则透传以便 DB 回滚补偿）
+        UserRateLimitResult result = StringUtils.hasText(context.getRateLimitMember())
+                ? redisLuaRateLimiter.tryAcquireUserQuota(
+                        template.getTemplateCode(), context.getReceiver(), rule, context.getRateLimitMember())
+                : redisLuaRateLimiter.tryAcquireUserQuota(
+                        template.getTemplateCode(), context.getReceiver(), rule);
 
-        // 4. 命中短窗口或 24 小时日上限时标记 429 拦截并给出精确原因
+        // 4. 命中短窗口或 24 小时日上限时标记 429 拦截并给出精确原因；放行且规则生效时标记已扣减配额
         if (result != null && result != UserRateLimitResult.ALLOWED) {
             context.block(429, result.getDefaultMessage(), name());
+        } else if (rule.isEffective() && StringUtils.hasText(context.getRateLimitMember())) {
+            context.setRateLimitAcquired(true);
         }
     }
 }

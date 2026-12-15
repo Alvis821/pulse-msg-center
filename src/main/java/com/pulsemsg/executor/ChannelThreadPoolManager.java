@@ -173,6 +173,10 @@ public class ChannelThreadPoolManager {
      *    b. 捕获 TimeoutException：调用 future.cancel(true)、recordFailed，并抛 RuntimeException 触发 MQ 重试；
      *    c. 捕获 InterruptedException：恢复中断标志 Thread.currentThread().interrupt()、cancel 任务、recordFailed 并抛 RuntimeException。
      *
+     * <p>JDK 底层边界注意：当 high 池队列满触发自定义 CallerRunsPolicy 时，ThreadPoolExecutor.submit() 会在返回 Future 之前
+     * 直接在调用线程同步跑完 task.run()，因此该路径下外层 future.get(10s) 无法中断正在同步执行的任务；
+     * 防止下游假死的超时兜底依赖 HttpClientConfig 的底层连接超时（2s）与读超时（3s）。
+     *
      * @param poolName 线程池名称（high / normal）
      * @param task     待执行的业务消费任务
      */
