@@ -20,6 +20,8 @@ import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -53,6 +55,7 @@ class ConsumeIdempotencyTest {
     private ChannelSenderFactory channelSenderFactory;
     private ChannelSender channelSender;
     private ObjectMapper objectMapper;
+    private TransactionTemplate transactionTemplate;
     private MessageConsumeDispatcher dispatcher;
     private final List<String> createdBizMsgIds = new ArrayList<>();
 
@@ -83,6 +86,13 @@ class ConsumeIdempotencyTest {
         when(rateLimiter.tryAcquireChannelToken(anyString(), anyInt(), anyDouble(), anyInt(), anyLong()))
                 .thenReturn(true);
 
+        transactionTemplate = mock(TransactionTemplate.class);
+        doAnswer(inv -> {
+            java.util.function.Consumer<TransactionStatus> action = inv.getArgument(0);
+            action.accept(mock(TransactionStatus.class));
+            return null;
+        }).when(transactionTemplate).executeWithoutResult(any());
+
         dispatcher = new MessageConsumeDispatcher(
                 objectMapper,
                 sendRecordMapper,
@@ -90,7 +100,8 @@ class ConsumeIdempotencyTest {
                 guard,
                 rateLimiter,
                 rateLimitProperties,
-                channelSenderFactory
+                channelSenderFactory,
+                transactionTemplate
         );
     }
 
@@ -253,7 +264,8 @@ class ConsumeIdempotencyTest {
                 degradedGuard,
                 rateLimiter,
                 rateLimitProperties,
-                channelSenderFactory
+                channelSenderFactory,
+                transactionTemplate
         );
 
         SendRecord initRecord = new SendRecord();

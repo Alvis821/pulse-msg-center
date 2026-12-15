@@ -20,10 +20,12 @@ import com.pulsemsg.mq.HighPriorityConsumer;
 import com.pulsemsg.mq.MqMessagePayload;
 import com.pulsemsg.mq.NormalBatchConsumer;
 import com.pulsemsg.outbox.OutboxMessageService;
+import com.pulsemsg.ratelimit.RedisLuaRateLimiter;
 import org.apache.rocketmq.spring.annotation.RocketMQMessageListener;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.client.RestClient;
 
@@ -31,8 +33,11 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -51,6 +56,7 @@ class MessageSendServiceV1StrategyTest {
     private SendRecordMapper sendRecordMapper;
     private OutboxMessageService outboxMessageService;
     private ChannelSenderFactory channelSenderFactory;
+    private RedisLuaRateLimiter redisLuaRateLimiter;
     private MessageSendServiceImpl service;
 
     @BeforeEach
@@ -61,6 +67,7 @@ class MessageSendServiceV1StrategyTest {
         sendRecordMapper = mock(SendRecordMapper.class);
         outboxMessageService = mock(OutboxMessageService.class);
         channelSenderFactory = mock(ChannelSenderFactory.class);
+        redisLuaRateLimiter = mock(RedisLuaRateLimiter.class);
 
         service = new MessageSendServiceImpl(
                 templateCacheService,
@@ -68,7 +75,8 @@ class MessageSendServiceV1StrategyTest {
                 sendTaskMapper,
                 sendRecordMapper,
                 outboxMessageService,
-                channelSenderFactory
+                channelSenderFactory,
+                redisLuaRateLimiter
         );
         // 显式切到 V1 同步直发模式
         ReflectionTestUtils.setField(service, "asyncEnabled", false);
@@ -175,5 +183,67 @@ class MessageSendServiceV1StrategyTest {
         // 校验 HttpClientConfig 成功构建基于 JDK 21 原生 HttpClient 的 RestClient
         RestClient client = new HttpClientConfig().restClient();
         assertNotNull(client);
+    }
+
+    @Test
+    void shouldReleaseUserRateLimitQuotaWhenV2OutboxTransactionFails() {
+        ReflectionTestUtils.setField(service, "asyncEnabled", true);
+
+        MsgTemplate smsTpl = new MsgTemplate();
+        smsTpl.setTemplateCode("AUTH_LOGIN_CODE");
+        smsTpl.setChannelType(ChannelType.MOCK_SMS.getCode());
+        smsTpl.setPriority(Priority.HIGH.getCode());
+        smsTpl.setStatus(1);
+        when(templateCacheService.getByCode("AUTH_LOGIN_CODE")).thenReturn(smsTpl);
+
+        doAnswer(inv -> {
+            com.pulsemsg.chain.FilterContext ctx = inv.getArgument(0);
+            ctx.setRenderedTitle("");
+            ctx.setRenderedContent("验证码 123456");
+            ctx.setRateLimitAcquired(true);
+            return null;
+        }).when(filterChainExecutor).execute(any());
+
+        doThrow(new DuplicateKeyException("Duplicate biz_msg_id"))
+                .when(outboxMessageService).saveAndScheduleDispatch(any(), any(), any());
+
+        MessageSendReq req = new MessageSendReq();
+        req.setBizMsgId("DUP-MSG-001");
+        req.setTemplateCode("AUTH_LOGIN_CODE");
+        req.setReceiver("13911112222");
+
+        assertThrows(DuplicateKeyException.class, () -> service.sendSingle(req));
+        verify(redisLuaRateLimiter, times(1))
+                .releaseUserQuota(eq("AUTH_LOGIN_CODE"), eq("13911112222"), anyString());
+    }
+
+    @Test
+    void shouldReleaseUserRateLimitQuotaWhenV1InsertFails() {
+        MsgTemplate smsTpl = new MsgTemplate();
+        smsTpl.setTemplateCode("AUTH_LOGIN_CODE");
+        smsTpl.setChannelType(ChannelType.MOCK_SMS.getCode());
+        smsTpl.setPriority(Priority.HIGH.getCode());
+        smsTpl.setStatus(1);
+        when(templateCacheService.getByCode("AUTH_LOGIN_CODE")).thenReturn(smsTpl);
+
+        doAnswer(inv -> {
+            com.pulsemsg.chain.FilterContext ctx = inv.getArgument(0);
+            ctx.setRenderedTitle("");
+            ctx.setRenderedContent("验证码 123456");
+            ctx.setRateLimitAcquired(true);
+            return null;
+        }).when(filterChainExecutor).execute(any());
+
+        when(sendRecordMapper.insert(any(SendRecord.class)))
+                .thenThrow(new DuplicateKeyException("Duplicate biz_msg_id"));
+
+        MessageSendReq req = new MessageSendReq();
+        req.setBizMsgId("DUP-V1-001");
+        req.setTemplateCode("AUTH_LOGIN_CODE");
+        req.setReceiver("13911113333");
+
+        assertThrows(DuplicateKeyException.class, () -> service.sendSingle(req));
+        verify(redisLuaRateLimiter, times(1))
+                .releaseUserQuota(eq("AUTH_LOGIN_CODE"), eq("13911113333"), anyString());
     }
 }

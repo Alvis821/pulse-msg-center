@@ -36,12 +36,13 @@ if tokens < requested then
     return 0
 end
 
--- 足够则原子扣减并回写（13 位毫秒时间戳必须走 %.0f，避免 Lua 5.1 %d 32 位溢出）
+-- 足够则原子扣减并回写（单调推进 last_refill_ms，防止时钟回拨将其改小导致后续多补令牌；13 位毫秒走 %.0f 防 32 位溢出）
 tokens = tokens - requested
+local nextRefillMs = math.max(lastRefillMs, nowMs)
 
 redis.call('HSET', KEYS[1],
         'tokens',         string.format('%.6f', tokens),
-        'last_refill_ms', string.format('%.0f', math.floor(nowMs)))
+        'last_refill_ms', string.format('%.0f', math.floor(nextRefillMs)))
 
 if ttlMs and ttlMs > 0 then
     redis.call('PEXPIRE', KEYS[1], string.format('%.0f', math.floor(ttlMs)))

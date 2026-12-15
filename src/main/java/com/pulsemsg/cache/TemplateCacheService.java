@@ -17,6 +17,7 @@ import org.springframework.stereotype.Service;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -90,29 +91,33 @@ public class TemplateCacheService {
      * @throws BizException 模板不存在时抛出 404 业务异常
      */
     public MsgTemplate getByCode(String templateCode) {
+        String normalizedCode = normalizeCode(templateCode);
+        if (normalizedCode.isEmpty()) {
+            throw new BizException(404, "模板不存在: " + templateCode);
+        }
         // 1. 查 L1 Caffeine（非 null 即命中：真模板直接返回，Optional.empty 直接抛 404）
-        Optional<MsgTemplate> l1 = templateLocalCache.getIfPresent(templateCode);
+        Optional<MsgTemplate> l1 = templateLocalCache.getIfPresent(normalizedCode);
         if (l1 != null) {
-            return l1.orElseThrow(() -> new BizException(404, "模板不存在: " + templateCode));
+            return l1.orElseThrow(() -> new BizException(404, "模板不存在: " + normalizedCode));
         }
         // 2. 查 L2 Redis（命中后回填 L1）
-        Optional<MsgTemplate> l2 = getFromRedis(templateCode);
+        Optional<MsgTemplate> l2 = getFromRedis(normalizedCode);
         if (l2 != null) {
-            templateLocalCache.put(templateCode, l2);
-            return l2.orElseThrow(() -> new BizException(404, "模板不存在: " + templateCode));
+            templateLocalCache.put(normalizedCode, l2);
+            return l2.orElseThrow(() -> new BizException(404, "模板不存在: " + normalizedCode));
         }
         // 3. L1/L2 都未命中，互斥锁回源 MySQL
-        Optional<MsgTemplate> result = loadFromDbWithLock(templateCode);
-        return result.orElseThrow(() -> new BizException(404, "模板不存在: " + templateCode));
+        Optional<MsgTemplate> result = loadFromDbWithLock(normalizedCode);
+        return result.orElseThrow(() -> new BizException(404, "模板不存在: " + normalizedCode));
     }
 
     /**
      * 失效指定模板的多级缓存（供 create / update / delete 后调用）。
      *
      * <p>主要处理流程：
-     * 1. 删除 Redis L2 缓存键（KEY_PREFIX + templateCode）；
-     * 2. 失效 Caffeine L1 本地缓存（templateLocalCache.invalidate(templateCode)）；
-     * 3. 打印 debug 日志记录失效的 templateCode。
+     * 1. 统一归一化编码为大写（与 MySQL utf8mb4_0900_ai_ci 大小写不敏感对齐，防止大小写混传造成缓存键分裂）；
+     * 2. 删除 Redis L2 缓存键（KEY_PREFIX + normalizedCode）；
+     * 3. 失效 Caffeine L1 本地缓存（templateLocalCache.invalidate(normalizedCode)）。
      *
      * <p>注意：create 成功后也需要调用本方法，防止此前有人查过该编码种下了 2 分钟空值缓存，
      * 导致刚创建好的模板短时间内仍读到 404。
@@ -120,19 +125,33 @@ public class TemplateCacheService {
      * @param templateCode 待失效缓存的模板编码
      */
     public void evict(String templateCode) {
-        // 1. 空参保护，避免拼出无效 Redis Key
-        if (templateCode == null || templateCode.isBlank()) {
+        // 1. 归一化编码并做空参保护，防止大小写分裂或拼出无效 Redis Key
+        String normalizedCode = normalizeCode(templateCode);
+        if (normalizedCode.isEmpty()) {
             return;
         }
         // 2. 先删 Redis L2（防先删 L1 后读请求把 L2 旧数据回填回 L1），失败仅告警不阻断 L1 清理
         try {
-            stringRedisTemplate.delete(KEY_PREFIX + templateCode);
+            stringRedisTemplate.delete(KEY_PREFIX + normalizedCode);
         } catch (Exception e) {
-            log.warn("Delete template cache failed, templateCode={}", templateCode, e);
+            log.warn("Delete template cache failed, templateCode={}", normalizedCode, e);
         }
         // 3. 再失效本地 Caffeine L1 缓存
-        templateLocalCache.invalidate(templateCode);
-        log.debug("Evicted template cache: templateCode={}", templateCode);
+        templateLocalCache.invalidate(normalizedCode);
+        log.debug("Evicted template cache: templateCode={}", normalizedCode);
+    }
+
+    /**
+     * 将模板编码归一化为去空白后的大写形式，避免 MySQL 大小写不敏感匹配与 Redis/Caffeine 大小写敏感键不一致。
+     *
+     * @param templateCode 原始模板编码
+     * @return 归一化后的大写模板编码，为空白时返回空串
+     */
+    private String normalizeCode(String templateCode) {
+        if (templateCode == null || templateCode.isBlank()) {
+            return "";
+        }
+        return templateCode.trim().toUpperCase(Locale.ROOT);
     }
 
     /**

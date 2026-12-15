@@ -46,6 +46,12 @@ public class FilterContext {
     /** 触发拦截的过滤器名称 */
     private String blockedBy;
 
+    /** 本次用户频控扣减写入 Redis ZSet 的唯一成员 ID（用于 DB 事务回滚时精准 ZREM 补偿） */
+    private String rateLimitMember;
+
+    /** 本次请求是否已真实扣减了有效用户频控配额 */
+    private boolean rateLimitAcquired;
+
     /**
      * 标记当前消息被拦截并记录归因信息，供执行器立即短路后续节点。
      *
