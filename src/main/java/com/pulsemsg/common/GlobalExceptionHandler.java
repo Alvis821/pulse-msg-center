@@ -7,9 +7,13 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.validation.FieldError;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
+import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.util.stream.Collectors;
@@ -17,8 +21,8 @@ import java.util.stream.Collectors;
 /**
  * 全局 REST 异常处理器。
  *
- * <p>同时对齐真实 HTTP 状态码（400/404/409/500）与统一 JSON 响应体 Result.code，
- * 避免网关监控、压测工具和调用方将异常误判为 HTTP 200 成功。
+ * <p>统一返回标准 HTTP 状态码（400/404/405/409/415/500）且将 Result.code 归一化为相同状态码，
+ * 避免网关监控、压测工具和调用方将异常误判为 HTTP 200 成功或将常规 4xx 误归为 500。
  */
 @Slf4j
 @RestControllerAdvice
@@ -31,7 +35,7 @@ public class GlobalExceptionHandler {
         if (status == null || (!status.is4xxClientError() && !status.is5xxServerError())) {
             status = HttpStatus.BAD_REQUEST;
         }
-        return ResponseEntity.status(status).body(Result.fail(e.getCode(), e.getMessage()));
+        return ResponseEntity.status(status).body(Result.fail(status.value(), e.getMessage()));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
@@ -49,6 +53,18 @@ public class GlobalExceptionHandler {
                 .body(Result.fail(400, e.getMessage()));
     }
 
+    @ExceptionHandler(MissingServletRequestParameterException.class)
+    public ResponseEntity<Result<Void>> handleMissingRequestParam(MissingServletRequestParameterException e) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(Result.fail(400, "缺少必填请求参数: " + e.getParameterName()));
+    }
+
+    @ExceptionHandler(MethodArgumentTypeMismatchException.class)
+    public ResponseEntity<Result<Void>> handleTypeMismatch(MethodArgumentTypeMismatchException e) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(Result.fail(400, "请求参数类型错误: " + e.getName()));
+    }
+
     @ExceptionHandler(HttpMessageNotReadableException.class)
     public ResponseEntity<Result<Void>> handleMessageNotReadable(HttpMessageNotReadableException e) {
         return ResponseEntity.status(HttpStatus.BAD_REQUEST)
@@ -59,6 +75,18 @@ public class GlobalExceptionHandler {
     public ResponseEntity<Result<Void>> handleNoResourceFound(NoResourceFoundException e) {
         return ResponseEntity.status(HttpStatus.NOT_FOUND)
                 .body(Result.fail(404, "请求路径不存在: " + e.getResourcePath()));
+    }
+
+    @ExceptionHandler(HttpRequestMethodNotSupportedException.class)
+    public ResponseEntity<Result<Void>> handleMethodNotSupported(HttpRequestMethodNotSupportedException e) {
+        return ResponseEntity.status(HttpStatus.METHOD_NOT_ALLOWED)
+                .body(Result.fail(405, "不支持的 HTTP 请求方法: " + e.getMethod()));
+    }
+
+    @ExceptionHandler(HttpMediaTypeNotSupportedException.class)
+    public ResponseEntity<Result<Void>> handleMediaTypeNotSupported(HttpMediaTypeNotSupportedException e) {
+        return ResponseEntity.status(HttpStatus.UNSUPPORTED_MEDIA_TYPE)
+                .body(Result.fail(415, "不支持的 Content-Type: " + e.getContentType()));
     }
 
     @ExceptionHandler(DuplicateKeyException.class)

@@ -18,10 +18,10 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Outbox 本地消息表定时扫表补偿调度器（防丢最后一道防线）。
+ * Outbox 本地消息表定时扫表补偿调度器（防丢补偿防线）。
  *
- * <p>当事务刚提交即发生应用宕机、MQ 瞬时不可用或异步投递队列满被丢弃时，
- * 由本调度器周期性扫描到期的 PENDING 记录重新投递 MQ，保证最终 100% 不丢消息。
+ * <p>当事务刚提交即发生应用宕机、MQ 瞬时不可用或异步投递队列满被降级时，
+ * 由本调度器周期性扫描到期的 PENDING 记录重新投递 MQ（最多 5 次指数退避，超限落 DEAD(2) 并告警转人工介入）。
  */
 @Slf4j
 @Component
@@ -31,11 +31,15 @@ public class OutboxRelayScheduler {
     /** 多实例防并发重复扫表的 Redis 分布式锁 Key */
     private static final String RELAY_LOCK_KEY = "pulse:outbox:relay:lock";
 
-    /** 分布式锁自动过期时间（秒），防调度节点异常宕机死锁 */
-    private static final long LOCK_TTL_SECONDS = 15L;
+    /**
+     * 分布式锁自动过期时间（秒）。
+     * 单次 syncSend 超时 3s 且含 2 次内部重试（最坏约 9s），叠加 10s 软超时预算最坏约 19s，
+     * 设为 30s 预留 11s 余量，大幅降低正常超时引发锁过期的概率（极端长 GC STW 仍靠消费端三层幂等兜底）。
+     */
+    static final long LOCK_TTL_SECONDS = 30L;
 
-    /** 单轮扫表软超时预算（毫秒），严格小于锁 TTL 预留 5 秒安全余量，防锁过期引发多实例并发重扫 */
-    private static final long MAX_ROUND_DURATION_MS = 10_000L;
+    /** 单轮扫表软超时预算（毫秒），配合 30s 锁 TTL 留足单次最坏投递耗时与安全余量 */
+    static final long MAX_ROUND_DURATION_MS = 10_000L;
 
     /** 单次 SQL 最多拉取条数，防止积压过大单次扫表撑爆 JVM 内存 */
     static final int BATCH_SIZE = 100;
@@ -57,7 +61,7 @@ public class OutboxRelayScheduler {
      * 每 1 秒调度一次：抢占分布式锁后按批连续扫描并补偿到期的 PENDING 本地消息。
      *
      * <p>主要处理流程：
-     * 1. 生成唯一 lockValue（UUID），通过 SET NX EX 15 尝试抢占 RELAY_LOCK_KEY 分布式锁；未抢到则直接跳过；
+     * 1. 生成唯一 lockValue（UUID），通过 SET NX EX 30 尝试抢占 RELAY_LOCK_KEY 分布式锁；未抢到则直接跳过；
      * 2. 在 10 秒软超时预算与最多 10 批上限内循环拉取到期 PENDING 记录（命中联合索引 idx_status_next_retry，每次 LIMIT 100）；
      * 3. 逐条调用 outboxMessageService.relaySingle(msg) 补偿投递；若单批全部失败说明 MQ 不可用，立即退出循环避免空转施压；
      * 4. 若本批不足 100 条说明到期积压已清空则提前结束，打印本轮汇总日志；
