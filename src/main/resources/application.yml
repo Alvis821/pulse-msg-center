@@ -27,7 +27,7 @@ spring:
           max-active: 64
           max-idle: 32
           min-idle: 8
-  # 真实邮件渠道（Day 12 配置 QQ/163 SMTP 授权码时通过环境变量注入，勿提交明文密码到 Git）
+  # 真实邮件渠道（配置 QQ/163 SMTP 授权码时通过环境变量注入，勿提交明文密码到 Git）
   mail:
     host: ${MAIL_HOST:smtp.qq.com}
     port: ${MAIL_PORT:465}
@@ -86,7 +86,7 @@ pulse:
         capacity: 30
         refill-rate: 20.0
   webhook:
-    # 钉钉 / 飞书群机器人 Webhook 地址（Day 12 配置，用环境变量传入）
+    # 钉钉 / 飞书群机器人 Webhook 地址（通过环境变量传入）
     default-url: ${PULSE_WEBHOOK_URL:}
   mock-sms:
     base-url: ${MOCK_SMS_BASE_URL:http://127.0.0.1:8080/mock/sms/send}

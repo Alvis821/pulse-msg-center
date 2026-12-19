@@ -1,4 +1,4 @@
-# PulseMsg — 企业级多渠道消息触达中台
+# PulseMsg — 高并发多渠道消息触达中台
 
 基于 **JDK 21 + Spring Boot 3.2 + MySQL 8 + Redis 7 + RocketMQ 5.1 + Caffeine + JUC + Docker** 构建的高并发多渠道消息触达中台（单体多包精简高并发架构）。支持多级缓存、责任链前置治理、滑动窗口/令牌桶双层 Lua 限流、Outbox 本地消息表事务防丢、双 Topic 物理隔离、JUC 双隔离线程池、消费端三层幂等闭环、策略工厂多渠道路由以及死信告警与一键重放。
 

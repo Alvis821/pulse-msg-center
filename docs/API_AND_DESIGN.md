@@ -1,6 +1,6 @@
 # PulseMsg 全局架构设计与完整接口文档
 
-> 本文档为 `pulse-msg-center` 的全局设计蓝图与 REST API 契约手册，可在 IDEA 中边写代码边对照查阅。
+> 本文档为 `pulse-msg-center` 的全局架构设计、中间件键规范与 REST API 契约参考。
 
 ---
 
@@ -8,14 +8,14 @@
 
 **PulseMsg** 是一个面向业务系统（交易、登录、营销、运维告警/AI Agent）的**高并发多渠道消息触达中台**，统一接管短信、邮件、钉钉/飞书 Webhook 等外部触达通道。
 
-| # | 真实生产痛点 | 本项目对应解法 | 对应日程 |
-| :---: | :--- | :--- | :---: |
-| 1 | 每次发消息都查 DB 拿模板，高频请求把 MySQL 读挂 | **Caffeine (L1) + Redis (L2) 多级缓存** + 空值防穿透 + 互斥锁防击穿 + 随机 TTL + 先更 DB 再删缓存 | Day 3 |
-| 2 | 恶意刷短信验证码 / 营销消息骚扰用户 | **责任链前置拦截**（参数渲染 → 黑名单/敏感词 → **Redis ZSet + Lua 原子滑动窗口频控**） | Day 4～5 |
-| 3 | 同步调用下游网关耗时 50～300ms，拖垮业务主接口且高并发雪崩 | **Outbox 本地消息表 + RocketMQ 异步削峰**（单事务落库 + `afterCommit` 投递 + `@Scheduled` 扫表防丢补偿） | Day 6 / Day 8 |
-| 4 | 10 万条营销群发把登录验证码堵在队列里发不出去 | **RocketMQ 双 Topic 优先级隔离**（`TOPIC_MSG_HIGH` vs `TOPIC_MSG_NORMAL`）+ **JUC 双隔离线程池** | Day 9～10 |
-| 5 | MQ 重复投递导致用户收到 2 条扣费短信；下游限流被打挂 | **三层消费幂等闭环**（Redis `done` 态 + 短 TTL 并发锁 + MySQL `biz_msg_id` 唯一索引乐观锁）+ **Lua 令牌桶限流** | Day 11 |
-| 6 | 下游偶发故障或彻底宕机时消息悄悄丢失，无法排查与补发 | **阶梯重试 `%RETRY%` → 死信队列 `%DLQ%` 落库 `dlq_alert_log` → 人工一键重放** | Day 12～13 |
+| # | 真实生产痛点 | 本项目对应解法 |
+| :---: | :--- | :--- |
+| 1 | 每次发消息都查 DB 拿模板，高频请求把 MySQL 读挂 | **Caffeine (L1) + Redis (L2) 多级缓存** + 空值防穿透 + 互斥锁防击穿 + 随机 TTL + 先更 DB 再删缓存 |
+| 2 | 恶意刷短信验证码 / 营销消息骚扰用户 | **责任链前置拦截**（参数渲染 → 黑名单/敏感词 → **Redis ZSet + Lua 原子滑动窗口频控**） |
+| 3 | 同步调用下游网关耗时 50～300ms，拖垮业务主接口且高并发雪崩 | **Outbox 本地消息表 + RocketMQ 异步削峰**（单事务落库 + `afterCommit` 投递 + `@Scheduled` 扫表防丢补偿） |
+| 4 | 10 万条营销群发把登录验证码堵在队列里发不出去 | **RocketMQ 双 Topic 优先级隔离**（`TOPIC_MSG_HIGH` vs `TOPIC_MSG_NORMAL`）+ **JUC 双隔离线程池** |
+| 5 | MQ 重复投递导致用户收到 2 条扣费短信；下游限流被打挂 | **三层消费幂等闭环**（Redis `done` 态 + 短 TTL 并发锁 + MySQL `biz_msg_id` 唯一索引乐观锁）+ **Lua 令牌桶限流** |
+| 6 | 下游偶发故障或彻底宕机时消息悄悄丢失，无法排查与补发 | **阶梯重试 `%RETRY%` → 死信队列 `%DLQ%` 落库 `dlq_alert_log` → 人工一键重放** |
 
 ---
 
@@ -72,15 +72,15 @@ sequenceDiagram
 
 ### Redis Key 清单（统一前缀 `pulse:`）
 
-| Key 格式 | 类型 | TTL | 用途 | 模块 |
-| :--- | :--- | :--- | :--- | :--- |
-| `pulse:tpl:{templateCode}` | String | 30min + 随机 0～5min（空值 2min） | 模板 L2 缓存 | Day 3 |
-| `pulse:tpl:lock:{templateCode}` | String (NX EX) | 5s | 缓存击穿互斥重建锁 | Day 3 |
-| `pulse:rl:user:{templateCode}:{receiver}` | ZSet | 窗口 + 60s | Lua 滑动窗口频控 | Day 5 |
-| `pulse:rl:channel:{channelTag}` | Hash | 1h | Lua 下游渠道令牌桶限流 | Day 11 |
-| `pulse:outbox:relay:lock` | String (NX EX) | 10s | Outbox 扫表补偿分布式锁 | Day 8 |
-| `pulse:msg:done:{bizMsgId}` | String | 24h | 消费完成态快速幂等 | Day 11 |
-| `pulse:msg:lock:{bizMsgId}` | String (NX EX) | 30s | 消费中并发防重短锁 | Day 11 |
+| Key 格式 | 类型 | TTL | 用途 |
+| :--- | :--- | :--- | :--- |
+| `pulse:tpl:{templateCode}` | String | 30min + 随机 0～5min（空值 2min） | 模板 L2 缓存（编码大写归一） |
+| `pulse:tpl:lock:{templateCode}` | String (NX EX) | 5s | 缓存击穿互斥重建锁 |
+| `pulse:rl:user:{templateCode}:{receiver}` | ZSet | 窗口 + 60s | Lua 滑动窗口用户频控 |
+| `pulse:rl:channel:{channelTag}` | Hash | 60s（可配置） | Lua 下游渠道令牌桶限流 |
+| `pulse:outbox:relay:lock` | String (NX EX) | 30s | Outbox 扫表补偿分布式锁 |
+| `pulse:msg:done:{bizMsgId}` | String | 24h | 消费完成态快速幂等 |
+| `pulse:msg:lock:{bizMsgId}` | String (NX EX) | 30s | 消费中并发防重短锁 |
 
 ### RocketMQ 拓扑
 
@@ -88,38 +88,42 @@ sequenceDiagram
 | :--- | :--- | :--- | :--- |
 | `TOPIC_MSG_HIGH` | 高优实时（验证码/告警） | `SMS` / `EMAIL` / `WEBHOOK` | `pulse-high-consumer-group` |
 | `TOPIC_MSG_NORMAL` | 普通批量（营销/通知） | `SMS` / `EMAIL` / `WEBHOOK` | `pulse-normal-consumer-group` |
-| `%DLQ%pulse-high-consumer-group` | 高优死信队列 | `*` | `pulse-dlq-consumer-group` |
-| `%DLQ%pulse-normal-consumer-group` | 普通死信队列 | `*` | `pulse-dlq-consumer-group` |
+| `%DLQ%pulse-high-consumer-group` | 高优死信队列 | `*` | `pulse-high-dlq-consumer-group` |
+| `%DLQ%pulse-normal-consumer-group` | 普通死信队列 | `*` | `pulse-normal-dlq-consumer-group` |
 
 ---
 
-## 4. 完整 REST API 契约（5 组 16 个接口）
+## 4. 完整 REST API 契约（5 组 20 个接口）
 
-统一响应：`{"code": 200, "message": "OK", "data": ...}`  
-业务码：`200` 成功 / `400` 参数错误 / `404` 不存在 / `409` 唯一键或乐观锁冲突 / `429` 触发频控 / `500` 系统异常 / `503` 下游渠道失败。
+统一响应：`{"code": 200, "message": "ok", "data": ...}`  
+HTTP 状态码与 `Result.code` 归一化：`200` 成功 / `400` 参数错误 / `404` 资源或路径不存在 / `405` 方法不支持（附 RFC 9110 `Allow` 头） / `409` 唯一键或乐观锁冲突 / `415` 不支持的 Content-Type / `500` 未预期系统异常；`MockSmsController` 故障注入返回真实 HTTP `503`。
 
-### A. 模板管理（`/api/templates` — Day 2）
+### A. 模板管理（`/api/templates`）
 - `POST /api/templates`：创建模板（`TemplateCreateReq`）
-- `GET /api/templates/{code}`：按编码查询模板
+- `GET /api/templates/{code}`：按编码查询模板（走 L1+L2 多级缓存）
 - `GET /api/templates?pageNum=1&pageSize=10&channelType=&status=`：分页条件查询
 - `PUT /api/templates/{code}`：局部更新模板（`TemplateUpdateReq`，`version` 乐观锁）
 - `DELETE /api/templates/{code}`：删除模板
+- `GET /api/templates/cache/stats`：查看 Caffeine L1 缓存命中率与淘汰统计
 
-### B. Mock 短信压测网关（`/mock/sms` — Day 2）
-- `POST /mock/sms/send`：模拟发短信（`MockSmsSendReq`，按 `delayMs` 延迟、`failRate` 随机返回 `503`）
+### B. Mock 短信压测网关（`/mock/sms`）
+- `POST /mock/sms/send`：模拟发短信（`MockSmsSendReq`，按 `delayMs` 延迟、`failRate` 随机返回 `503`，并按 `bizMsgId` 维护成功回执幂等缓存）
 - `POST /mock/sms/config`：动态修改延迟与故障率（`MockSmsConfigReq`）
 - `GET /mock/sms/stats`：查询当前配置与 `LongAdder` 统计计数
 
-### C. 消息发送与查询（`/api/messages` — Day 6 / Day 8）
+### C. 消息发送与查询（`/api/messages`）
 - `POST /api/messages/send`：单条消息发送
 - `POST /api/messages/batch`：批量群发消息
 - `GET /api/messages/tasks/{taskNo}`：查询批次任务进度
 - `GET /api/messages/records?taskId=&status=&receiver=&pageNum=1&pageSize=20`：分页查询发送明细
 
-### D. 线程池监控与动态调参（`/api/monitor/pools` — Day 10）
+### D. 线程池与 Outbox 监控（`/api/monitor`）
 - `GET /api/monitor/pools`：获取高优池 / 批量池实时运行指标
+- `GET /api/monitor/pools/{poolName}`：获取单个隔离线程池实时指标（`high` / `normal`）
 - `PUT /api/monitor/pools/{poolName}`：动态调整 `corePoolSize` / `maxPoolSize`（`high` / `normal`）
+- `GET /api/monitor/outbox`：查询 Outbox `afterCommit` 异步投递线程池状态与队列满降级计数
 
-### E. 死信告警与一键重放（`/api/dlq/alerts` — Day 13）
+### E. 死信告警与一键重放（`/api/dlq/alerts`）
 - `GET /api/dlq/alerts?handleStatus=0&pageNum=1&pageSize=20`：分页查询死信记录
 - `POST /api/dlq/alerts/{id}/replay`：重置状态并重新投递原 Topic
+- `POST /api/dlq/alerts/{id}/ignore`：幂等标记死信告警为已忽略
