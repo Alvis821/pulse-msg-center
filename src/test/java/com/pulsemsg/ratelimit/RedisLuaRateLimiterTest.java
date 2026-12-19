@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Day 5 Redis ZSet + Lua 滑动窗口频控集成测试（直连本地 Redis 127.0.0.1:6379）。
+ * Redis ZSet + Lua 滑动窗口频控集成测试（直连本地 Redis 127.0.0.1:6379）。
  *
  * <p>重点验证：短窗口拦截不污染 ZSet、滑窗过期自动恢复、24h 日上限独立返回码、20 线程并发原子性零超发。
  */

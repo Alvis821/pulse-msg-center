@@ -18,7 +18,7 @@ import java.util.Map;
 /**
  * 钉钉 / 飞书群机器人 Webhook 真实触达发送器（按 URL 自动适配 JSON 报文格式）。
  *
- * <p>同时作为后续副项目 ops-pilot-agent 联动告警的真实出口。
+ * <p>支持作为业务系统与外部监控诊断服务的统一群机器人告警推送出口。
  */
 @Slf4j
 @Component

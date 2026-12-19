@@ -21,7 +21,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.when;
 
 /**
- * Day 4/5 前置责任链单元测试（基于真实 Spring IoC 容器验证 @Order 排序、全链路短路与 429 频控拦截）。
+ * 消息前置责任链单元测试（基于真实 Spring IoC 容器验证 @Order 排序、全链路短路与 429 频控拦截）。
  */
 @SpringJUnitConfig(classes = {
         FilterChainExecutor.class,

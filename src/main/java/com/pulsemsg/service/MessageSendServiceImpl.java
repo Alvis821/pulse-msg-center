@@ -33,12 +33,10 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * 消息发送服务 V1 同步直发基线实现（Day 6）。
+ * 消息发送与查询核心业务实现（支持 V2 异步削峰与 V1 同步直发双模式切换）。
  *
- * <p>串联起 Day 1~Day 5 的全部核心模块：二级缓存查模板 -> 前置责任链（渲染/黑名单/Lua 频控）
- * -> 落库 send_task &amp; send_record -> 同步 HTTP 调用 MockSmsController 网关。
- * 本版本刻意采用同步阻塞直发，用来在 JMeter 中压出优化前基线（QPS / RT / P99），
- * 供 Week 2 改造为 Outbox + RocketMQ 异步削峰后做量化对比。
+ * <p>统一串联多级缓存模板加载、前置责任链安检（参数渲染 / 黑名单敏感词 / Redis ZSet+Lua 滑动窗口频控）、
+ * V2 Outbox 单事务落三表与 afterCommit 异步投递 RocketMQ（或 V1 同步多渠道策略直发），并在写库异常回滚时执行频控配额 ZREM 补偿。
  */
 @Slf4j
 @Service
@@ -57,16 +55,17 @@ public class MessageSendServiceImpl implements MessageSendService {
     private boolean asyncEnabled;
 
     /**
-     * 单条消息同步发送（V1 基线版）。
+     * 单条消息发送（默认走 V2 Outbox 异步削峰，关闭异步开关时走 V1 同步直发）。
      *
      * <p>主要处理流程：
      * 1. 通过 templateCacheService.getByCode(req.getTemplateCode()) 从多级缓存加载模板（不存在自动抛 404）；
-     * 2. 创建并插入 send_task 主任务记录（totalCount=1，status=1 执行中，taskNo 用 UUID 简写生成）；
-     * 3. 构造 FilterContext 并执行 filterChainExecutor.execute(ctx)；
-     * 4. 构造 SendRecord（bizMsgId 优先取 req.getBizMsgId()，否则自动生成）；
+     * 2. 若 asyncEnabled 为 true，委托 acceptAsyncV2 走责任链与 Outbox 单事务异步受理路径并立即返回；
+     * 3. 否则走 V1 同步路径：创建并插入 send_task 主任务记录（totalCount=1，status=1 执行中，taskNo 用 UUID 简写生成）；
+     * 4. 构造 FilterContext 并执行 filterChainExecutor.execute(ctx)；
+     * 5. 构造 SendRecord（bizMsgId 优先取 req.getBizMsgId()，否则自动生成）：
      *    a. 若 ctx.isBlocked() 为 true：状态置为 BLOCKED(3)、记录 failReason，落库后跳过下游调用；
      *    b. 若放行：先按 INIT(0) 落库，再调 dispatchSyncV1(record) 同步发往下游并更新最终状态；
-     * 5. 更新 send_task 的 successCount、failCount 与最终 status（全成功=2，存在失败或拦截=3），组装 MessageSendResp 返回。
+     * 6. 更新 send_task 的 successCount、failCount 与最终 status（全成功=2，存在失败或拦截=3），组装 MessageSendResp 返回。
      *
      * @param req 单条发送请求
      * @return 发送回执与明细
@@ -176,7 +175,7 @@ public class MessageSendServiceImpl implements MessageSendService {
     }
 
     /**
-     * 批量群发消息（V1 同步逐条直发基线版）。
+     * 批量群发消息（默认走 V2 Outbox 异步批量受理，关闭异步开关时走 V1 同步逐条直发）。
      *
      * <p>主要处理流程：
      * 1. 从多级缓存加载模板，创建并插入 send_task（totalCount = req.getReceivers().size()，status = 1）；

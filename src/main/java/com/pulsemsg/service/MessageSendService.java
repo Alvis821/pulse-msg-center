@@ -8,10 +8,10 @@ import com.pulsemsg.entity.SendRecord;
 import com.pulsemsg.entity.SendTask;
 
 /**
- * 消息发送与查询核心业务接口。
+ * 消息发送与发送进度查询核心业务接口。
  *
- * <p>Day 6 先实现 V1 同步直发基线版（用于采集 JMeter 基准压测数据）；
- * Week 2 将平滑演进为 Outbox + RocketMQ 高/低优异步削峰版。
+ * <p>支持单条实时发送与批量群发（通过 pulse.send.async-enabled 支持 V2 Outbox + RocketMQ 异步削峰主路径
+ * 与 V1 同步直发基线模式平滑切换），并提供批次任务进度与发送明细分页查询。
  */
 public interface MessageSendService {
 

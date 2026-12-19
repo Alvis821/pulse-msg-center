@@ -22,11 +22,8 @@ import java.time.LocalDateTime;
 /**
  * RocketMQ 消费核心处理器（由高优消费者与普通批量消费者共同复用）。
  *
- * <p>演进路线（分层叠加、零返工）：
- * 1. Day 9：反序列化 MqMessagePayload -> 调下游发送 -> 乐观更新 send_record 与原子递增 send_task；
- * 2. Day 10：由双 Topic 消费者提交到 JUC 高优/批量双隔离线程池执行；
- * 3. Day 11：接入三层消费幂等闭环（Redis done + 短锁 + DB 确认）与下游 Lua 令牌桶限流；
- * 4. Day 12：将 sendToDownstream 升级为 ChannelSenderFactory 策略工厂（真实 SMTP / Webhook / MockSMS）。
+ * <p>在 JUC 双隔离线程池内统一串联：毒丸消息防御、三层消费幂等闭环（Redis 完成态快判 + 短 TTL 并发防重锁
+ * + MySQL 状态机二次确认）、下游渠道 Lua 令牌桶限流、多渠道策略工厂真实触达以及短编程式事务状态回写。
  */
 @Slf4j
 @Service
@@ -45,7 +42,7 @@ public class MessageConsumeDispatcher {
     /**
      * 执行单条 MQ 消息的三层幂等校验、下游令牌桶限流、真实投递与状态机流转。
      *
-     * <p>主要处理流程（Day 11 完整防穿帮闭环）：
+     * <p>主要处理流程：
      * 1. 反序列化 MqMessagePayload；毒丸坏消息（JsonProcessingException 或缺失 bizMsgId）直接确认丢弃；
      * 2. 第 1 层幂等（Redis 完成态快判）：调用 idempotencyGuard.isDone(bizMsgId)，为 true 直接 return 幂等跳过；
      * 3. 第 2 层幂等（Redis 短 TTL 并发锁）：调用 lockToken = idempotencyGuard.tryLock(bizMsgId)；
@@ -117,7 +114,7 @@ public class MessageConsumeDispatcher {
                 throw new RuntimeException("下游渠道触发令牌桶限流，延后重试，bizMsgId=" + bizMsgId + ", channelTag=" + channelTag);
             }
 
-            // 3. 调用下游渠道执行实际发送；失败时递增重试次数并重抛异常，触发 RocketMQ 阶梯重试 (%RETRY%)
+            // 6. 调用下游渠道执行实际发送；失败时递增重试次数并重抛异常，触发 RocketMQ 阶梯重试 (%RETRY%)
             try {
                 sendToDownstream(payload);
             } catch (Exception e) {
@@ -136,7 +133,7 @@ public class MessageConsumeDispatcher {
                 throw new RuntimeException("消息消费失败，触发 RocketMQ 阶梯重试，bizMsgId=" + bizMsgId, e);
             }
 
-            // 4. 发送成功：仅将“更新明细 SUCCESS(1) + 递增主任务成功数”收口在一个短编程式事务内（绝不把外部 HTTP 调用包进事务），
+            // 7. 发送成功：仅将“更新明细 SUCCESS(1) + 递增主任务成功数”收口在一个短编程式事务内（绝不把外部 HTTP 调用包进事务），
             //    保证两张表状态原子一致，避免在两句 SQL 之间宕机导致明细成功但主任务计数少 1
             transactionTemplate.executeWithoutResult(txStatus -> {
                 LambdaUpdateWrapper<SendRecord> successWrapper = Wrappers.<SendRecord>lambdaUpdate()

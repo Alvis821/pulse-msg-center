@@ -91,6 +91,7 @@
 ```bash
 cd docker
 docker compose up -d
+cd ..
 # 返回项目根目录启动应用或运行全量 57 项自动化测试
 mvn spring-boot:run
 ```

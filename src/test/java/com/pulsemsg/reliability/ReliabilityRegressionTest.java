@@ -33,7 +33,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * 针对第三方复测揪出的可靠性边界 Bug 的专项回归测试：
+ * 核心可靠性边界专项回归测试：
  * 1. 模板多级缓存大小写归一化（防小写查库建缓存后停用大写编码残留脏缓存）；
  * 2. MockSmsController 下游按 bizMsgId 幂等回执（仅缓存 200 成功回执、不缓存 503 失败）。
  */

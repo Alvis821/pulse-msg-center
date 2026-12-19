@@ -14,8 +14,8 @@ import java.util.UUID;
 /**
  * Redis + Lua 原子限流与频控执行器。
  *
- * <p>Day 5 承载基于 ZSet 的用户防骚扰滑动窗口频控（user_sliding_window.lua）；
- * Day 11 将在本类中扩展下游短信渠道令牌桶限流（channel_token_bucket.lua）。
+ * <p>封装两类原子限流能力：基于 ZSet 的用户防骚扰双阈值滑动窗口频控（user_sliding_window.lua，支持写库回滚 ZREM 配额回补）
+ * 与基于单 Key Hash 的下游渠道令牌桶限流（channel_token_bucket.lua，保护第三方网关稳态吞吐）。
  */
 @Slf4j
 @Component

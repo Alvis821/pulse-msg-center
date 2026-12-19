@@ -22,7 +22,7 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Day 8 Outbox 本地消息表 + 扫表补偿 + RocketMQ 真实链路集成测试。
+ * Outbox 本地消息表 + 扫表补偿 + RocketMQ 真实链路集成测试。
  *
  * <p>直连本地 Docker MySQL 8 + Redis 7 + RocketMQ 5.1.4，验证：
  * 1. 优先级双 Topic 路由与 null 防拆箱；
@@ -69,7 +69,7 @@ class OutboxIntegrationTest {
         task.setSuccessCount(0);
         task.setFailCount(0);
         task.setStatus(1);
-        task.setCreatedBy("day8-test");
+        task.setCreatedBy("outbox-it");
         return task;
     }
 

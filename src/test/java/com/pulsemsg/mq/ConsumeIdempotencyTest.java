@@ -41,7 +41,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 
 /**
- * 消费端三层防穿帮幂等闭环 + 下游令牌桶联动测试（真 Docker Redis 分布式锁/完成态缓存 + 10 并发防双发短信验证）。
+ * 消费端三层防重幂等闭环 + 下游令牌桶联动测试（真 Docker Redis 分布式锁/完成态缓存 + 10 并发防双发短信验证）。
  */
 class ConsumeIdempotencyTest {
 
@@ -200,7 +200,7 @@ class ConsumeIdempotencyTest {
             pool.shutdownNow();
         }
 
-        // 核心防穿帮断言：10 并发仅 1 次真发下游；其余 9 个必须抛异常走 RECONSUME_LATER，绝不假成功吞消息
+        // 核心并发幂等断言：10 并发仅 1 次真发下游；其余 9 个必须抛异常走 RECONSUME_LATER，绝不假成功吞消息
         assertEquals(1, downstreamCalls.get(), "10 并发重复投递下游只能被调用 1 次");
         assertEquals(1, okCount.get(), "首轮只能有 1 个抢锁线程成功消费");
         assertEquals(9, retryThrownCount.get(), "其余 9 个未抢到锁线程必须抛异常触发延迟重试");

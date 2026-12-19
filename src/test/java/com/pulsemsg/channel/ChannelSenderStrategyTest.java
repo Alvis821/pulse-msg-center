@@ -22,7 +22,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 
 /**
- * Day 12 多渠道策略工厂与 3 个具体发送器（MockSMS / 真实 SMTP 邮件 / 飞书与钉钉 Webhook）单元测试。
+ * 多渠道策略工厂与 3 个具体发送器（MockSMS / 真实 SMTP 邮件 / 飞书与钉钉 Webhook）单元测试。
  */
 class ChannelSenderStrategyTest {
 

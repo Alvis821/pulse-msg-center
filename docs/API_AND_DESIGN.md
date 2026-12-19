@@ -124,6 +124,6 @@ HTTP 状态码与 `Result.code` 归一化：`200` 成功 / `400` 参数错误 / 
 - `GET /api/monitor/outbox`：查询 Outbox `afterCommit` 异步投递线程池状态与队列满降级计数
 
 ### E. 死信告警与一键重放（`/api/dlq/alerts`）
-- `GET /api/dlq/alerts?handleStatus=0&pageNum=1&pageSize=20`：分页查询死信记录
+- `GET /api/dlq/alerts?pageNum=1&pageSize=10&handleStatus=`：分页查询死信记录（`handleStatus` 可选：0-待处理 / 1-已重放 / 2-已忽略）
 - `POST /api/dlq/alerts/{id}/replay`：重置状态并重新投递原 Topic
 - `POST /api/dlq/alerts/{id}/ignore`：幂等标记死信告警为已忽略

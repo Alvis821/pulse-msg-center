@@ -36,7 +36,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * Day 13 死信队列异常落库与人工一键重放核心服务单元测试（纯 Mockito 隔离验证状态机、防并发与边界条件）。
+ * 死信队列异常落库与人工一键重放核心服务单元测试（纯 Mockito 隔离验证状态机、防并发与边界条件）。
  */
 class DlqAlertServiceTest {
 
