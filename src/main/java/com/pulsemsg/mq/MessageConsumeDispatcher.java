@@ -18,6 +18,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * RocketMQ 消费核心处理器（由高优消费者与普通批量消费者共同复用）。
@@ -49,13 +50,14 @@ public class MessageConsumeDispatcher {
      *    若返回 null（另一条重复消息正在发送中），严禁 return 成功，必须抛出 RuntimeException 触发 RocketMQ RECONSUME_LATER 稍后重试；
      * 4. 进入 try { ... } finally { idempotencyGuard.unlockSafely(bizMsgId, lockToken); } 保护核心执行：
      *    a. 第 3 层幂等（MySQL 查库二次确认）：查 send_record，不存在直接 return；若 status == SUCCESS(1)，
-     *       先调用 idempotencyGuard.markDone(bizMsgId) 回填完成态缓存，再 return；
+     *       先调用 idempotencyGuard.markDone(bizMsgId) 回填完成态缓存再 return；若 status != INIT(0)（如 FAILED/BLOCKED 终态），
+     *       直接 return 跳过下游投递且不写 done 缓存，避免阻断后续死信人工重放；
      *    b. 下游渠道令牌桶限流：通过 resolveChannelTag(payload.getChannelType()) 取渠道 Tag 并从 channelRateLimitProperties 查配置，
      *       若配置存在则调用 redisLuaRateLimiter.tryAcquireChannelToken(...)，被限流时打 warn 日志并抛 RuntimeException 触发 MQ 延后重试；
      *    c. 调用 sendToDownstream(payload) 发往下游（失败则 retry_count + 1 并重抛异常进 %RETRY%，保持 status=0）；
-     *    d. 发送成功：执行状态机乐观条件更新 WHERE biz_msg_id=? AND status=0 -> status=1；
+     *    d. 发送成功：在短编程式事务内执行状态机乐观条件更新 WHERE biz_msg_id=? AND status=0 -> status=1；
      *       仅当 rows > 0 时调用 sendTaskMapper.incrementSuccessCount(payload.getTaskId())；
-     *       最后调用 idempotencyGuard.markDone(bizMsgId) 写入 24h 完成态缓存。
+     *       最后仅在更新命中（rows > 0）或二次查库确认为 SUCCESS(1) 时调用 idempotencyGuard.markDone(bizMsgId) 写入 24h 完成态缓存。
      *
      * @param payloadJson RocketMQ 消息 JSON 字符串
      * @param lane        消费通道标识（HIGH / NORMAL，用于日志追踪与监控区分）
@@ -104,6 +106,12 @@ public class MessageConsumeDispatcher {
                 idempotencyGuard.markDone(bizMsgId);
                 return;
             }
+            if (!Integer.valueOf(RecordStatus.INIT.getCode()).equals(record.getStatus())) {
+                // 已处于 FAILED(2) 或 BLOCKED(3) 终态：跳过下游发送且不写 done 缓存，避免阻断后续死信人工重放
+                log.warn("[{}] send_record 非待发状态(status={})，跳过下游投递，bizMsgId={}",
+                        lane, record.getStatus(), bizMsgId);
+                return;
+            }
 
             // 5. 下游渠道令牌桶限流：触发限流则抛异常走 RocketMQ 延迟重试，保护三方渠道不被打爆
             String channelTag = resolveChannelTag(payload.getChannelType());
@@ -134,7 +142,8 @@ public class MessageConsumeDispatcher {
             }
 
             // 7. 发送成功：仅将“更新明细 SUCCESS(1) + 递增主任务成功数”收口在一个短编程式事务内（绝不把外部 HTTP 调用包进事务），
-            //    保证两张表状态原子一致，避免在两句 SQL 之间宕机导致明细成功但主任务计数少 1
+            //    保证两张表状态原子一致；且仅当本线程更新命中或二次查库确认为 SUCCESS(1) 时才写入 24h 完成态缓存
+            AtomicBoolean canMarkDone = new AtomicBoolean(false);
             transactionTemplate.executeWithoutResult(txStatus -> {
                 LambdaUpdateWrapper<SendRecord> successWrapper = Wrappers.<SendRecord>lambdaUpdate()
                         .eq(SendRecord::getBizMsgId, bizMsgId)
@@ -147,12 +156,22 @@ public class MessageConsumeDispatcher {
                     if (payload.getTaskId() != null) {
                         sendTaskMapper.incrementSuccessCount(payload.getTaskId());
                     }
+                    canMarkDone.set(true);
                     log.debug("[{}] 消息消费发送成功，bizMsgId={}, taskId={}", lane, bizMsgId, payload.getTaskId());
                 } else {
-                    log.warn("[{}] 状态机乐观更新未命中（可能已被并发消费完成），bizMsgId={}", lane, bizMsgId);
+                    SendRecord latest = sendRecordMapper.selectOne(
+                            Wrappers.<SendRecord>lambdaQuery().eq(SendRecord::getBizMsgId, bizMsgId)
+                    );
+                    if (latest != null && Integer.valueOf(RecordStatus.SUCCESS.getCode()).equals(latest.getStatus())) {
+                        canMarkDone.set(true);
+                    }
+                    log.warn("[{}] 状态机乐观更新未命中(latestStatus={})，bizMsgId={}",
+                            lane, latest != null ? latest.getStatus() : null, bizMsgId);
                 }
             });
-            idempotencyGuard.markDone(bizMsgId);
+            if (canMarkDone.get()) {
+                idempotencyGuard.markDone(bizMsgId);
+            }
         } finally {
             idempotencyGuard.unlockSafely(bizMsgId, lockToken);
         }

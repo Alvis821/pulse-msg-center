@@ -73,10 +73,10 @@
    - **解法与验证**：将 `HighPriorityConsumer.consumeThreadNumber` 调为 `32`、`high.queue-capacity` 缩为 `8`（总槽位 `16 + 8 = 24 < 32`）并加入单测不变量断言；复测高压下 `largestPoolSize` 实测扩至 `16`、`CallerRunsPolicy` 真实触发回压（2 线程实测 `22` 次、高压实测 `13,980` 次）。
 
 3. **调优案例三：连接池 + JDBC 组提交调优（同为 80 并发：V1 `408.7 → 867.0` / V2 受理 `957.1 → 1,709.9 QPS`）**
-   - **根因与解法**：默认 HikariCP 仅 10 个连接，被主受理写事务、Outbox 回写与消费者更新三路争抢，且压制了 InnoDB `innodb_flush_log_at_trx_commit=1` 的组提交（Group Commit）；调优 HikariCP `16/40` + MySQL JDBC `cachePrepStmts` / `useServerPrepStmts` / `rewriteBatchedStatements` + Lettuce 64 后，同配置下 V1 80 并发从 `408.7 → 867.0 QPS`（P99 `254 → 104ms`），V2 异步受理 80 并发从 `957.1 → 1,709.9 QPS`（P99 `141 → 72ms`）。
+   - **根因与解法**：默认 HikariCP 仅 10 个连接，被主受理写事务、Outbox 回写与消费者更新三路争抢，且压制了 InnoDB `innodb_flush_log_at_trx_commit=1` 的组提交（Group Commit）；调优 HikariCP `16/40` + MySQL JDBC `cachePrepStmts` / `useServerPrepStmts` 服务端预编译缓存 + Lettuce 64（V1 另叠加 `JdkClientHttpRequestFactory` 长连接复用）后，同配置下 V1 80 并发达 `867.0 QPS`（P99 `104ms`），V2 异步受理 80 并发从 `957.1 → 1,709.9 QPS`（P99 `141 → 72ms`）。
 
 4. **调优案例四：20 万行 `send_record` 慢 SQL 联合索引优化（`43.4ms → 0.087ms`）**
-   - **场景**：运营后台按模板与状态排查近期失败明细：`SELECT id, biz_msg_id, receiver, fail_reason, created_at FROM send_record WHERE template_code = 'AUTH_LOGIN_CODE' AND status = 2 ORDER BY created_at DESC LIMIT 20`。
+   - **场景**：运营后台按模板与状态排查近期失败明细（`GET /api/messages/records?templateCode=AUTH_LOGIN_CODE&status=2`）：`SELECT id, biz_msg_id, receiver, fail_reason, created_at FROM send_record WHERE template_code = 'AUTH_LOGIN_CODE' AND status = 2 ORDER BY created_at DESC LIMIT 20`。
    - **前后对比**：优化前 `EXPLAIN` 为 `type=ALL`、`Using where; Using filesort`，`EXPLAIN ANALYZE` 扫描 20 万行耗时 **`41.5 ~ 43.4 ms`**；新增 `idx_tpl_status_created (template_code, status, created_at)` 后变为 `type=ref`、`Backward index scan`（消除 `Using filesort`），倒序读取 20 行即停，耗时降至 **`0.087 ms`**。
 
 5. **并发排障案例五：根治滑动窗口 Lua 脚本跨毫秒并发超发**
@@ -92,7 +92,7 @@
 cd docker
 docker compose up -d
 cd ..
-# 返回项目根目录启动应用或运行全量 57 项自动化测试
+# 返回项目根目录启动应用或运行全量 60 项自动化测试
 mvn spring-boot:run
 ```
 

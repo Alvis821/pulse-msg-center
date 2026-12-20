@@ -76,7 +76,7 @@ class RedisLuaRateLimiterTest {
     void shouldEnforceShortWindowAndRecoverAfterSlide() throws InterruptedException {
         Assumptions.assumeTrue(redisAvailable, "本地 Redis (127.0.0.1:6379) 未启动，跳过真实 Lua 集成测试");
 
-        String tpl = "DAY5_SHORT_TEST";
+        String tpl = "RL_SHORT_TEST";
         String receiver = uniqueReceiver();
         RateLimitRule rule = new RateLimitRule(1, 2, 10); // 1秒最多2次
         try {
@@ -101,7 +101,7 @@ class RedisLuaRateLimiterTest {
     void shouldEnforceDailyLimitIndependentlyWithoutPollutingZSet() throws InterruptedException {
         Assumptions.assumeTrue(redisAvailable, "本地 Redis (127.0.0.1:6379) 未启动，跳过真实 Lua 集成测试");
 
-        String tpl = "DAY5_DAILY_TEST";
+        String tpl = "RL_DAILY_TEST";
         String receiver = uniqueReceiver();
         RateLimitRule rule = new RateLimitRule(1, 2, 3); // 1秒最多2次，模拟日窗口5秒最多3次
         long simulatedDailyWindowMs = 5000L;
@@ -133,7 +133,7 @@ class RedisLuaRateLimiterTest {
     void shouldGuaranteeAtomicityUnder20ConcurrentThreads() throws Exception {
         Assumptions.assumeTrue(redisAvailable, "本地 Redis (127.0.0.1:6379) 未启动，跳过真实 Lua 集成测试");
 
-        String tpl = "DAY5_CONCURRENT_TEST";
+        String tpl = "RL_CONCURRENT_TEST";
         String receiver = uniqueReceiver();
         RateLimitRule rule = new RateLimitRule(10, 3, 10); // 10秒内只允许3次
         int threads = 20;

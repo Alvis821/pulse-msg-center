@@ -42,12 +42,17 @@ public interface MessageSendService {
     /**
      * 分页条件查询单条发送明细（GET /api/messages/records）。
      *
-     * @param taskId   可选，按主任务 ID 过滤
-     * @param status   可选，按明细状态过滤（0-待发 1-成功 2-失败 3-拦截）
-     * @param receiver 可选，按接收人精确过滤
-     * @param pageNum  当前页码
-     * @param pageSize 每页条数
+     * @param taskId       可选，按主任务 ID 过滤
+     * @param templateCode 可选，按模板编码过滤（配合 status 命中 idx_tpl_status_created）
+     * @param status       可选，按明细状态过滤（0-待发 1-成功 2-失败 3-拦截）
+     * @param receiver     可选，按接收人精确过滤
+     * @param pageNum      当前页码
+     * @param pageSize     每页条数
      * @return 分页发送明细
      */
-    Page<SendRecord> pageRecords(Long taskId, Integer status, String receiver, int pageNum, int pageSize);
+    Page<SendRecord> pageRecords(Long taskId, String templateCode, Integer status, String receiver, int pageNum, int pageSize);
+
+    default Page<SendRecord> pageRecords(Long taskId, Integer status, String receiver, int pageNum, int pageSize) {
+        return pageRecords(taskId, null, status, receiver, pageNum, pageSize);
+    }
 }

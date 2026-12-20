@@ -102,7 +102,7 @@ HTTP 状态码与 `Result.code` 归一化：`200` 成功 / `400` 参数错误 / 
 - `POST /api/templates`：创建模板（`TemplateCreateReq`）
 - `GET /api/templates/{code}`：按编码查询模板（走 L1+L2 多级缓存）
 - `GET /api/templates?pageNum=1&pageSize=10&channelType=&status=`：分页条件查询
-- `PUT /api/templates/{code}`：局部更新模板（`TemplateUpdateReq`，`version` 乐观锁）
+- `PUT /api/templates/{code}`：局部更新模板（`TemplateUpdateReq`，支持传入 `version` 乐观锁防并发覆盖）
 - `DELETE /api/templates/{code}`：删除模板
 - `GET /api/templates/cache/stats`：查看 Caffeine L1 缓存命中率与淘汰统计
 
@@ -115,7 +115,7 @@ HTTP 状态码与 `Result.code` 归一化：`200` 成功 / `400` 参数错误 / 
 - `POST /api/messages/send`：单条消息发送
 - `POST /api/messages/batch`：批量群发消息
 - `GET /api/messages/tasks/{taskNo}`：查询批次任务进度
-- `GET /api/messages/records?taskId=&status=&receiver=&pageNum=1&pageSize=20`：分页查询发送明细
+- `GET /api/messages/records?taskId=&templateCode=&status=&receiver=&pageNum=1&pageSize=20`：分页查询发送明细
 
 ### D. 线程池与 Outbox 监控（`/api/monitor`）
 - `GET /api/monitor/pools`：获取高优池 / 批量池实时运行指标

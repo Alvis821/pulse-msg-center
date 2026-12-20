@@ -12,7 +12,8 @@ public interface SendTaskMapper extends BaseMapper<SendTask> {
     /**
      * 原子递增批次主任务成功数，并在全部明细完成时自动推进任务终态（2-已完成 / 3-部分失败）。
      *
-     * <p>使用 MySQL 行级原子自增避免多线程并发消费更新同一行时发生丢失更新（Lost Update）。
+     * <p>使用 MySQL 行级原子自增避免多线程并发消费更新同一行时发生丢失更新（Lost Update）；
+     * 注意 MySQL 单表 UPDATE 按从左到右顺序求值，后续 CASE 表达式读取的已是自增后的新 success_count。
      *
      * @param taskId 主任务 ID
      * @return 受影响行数

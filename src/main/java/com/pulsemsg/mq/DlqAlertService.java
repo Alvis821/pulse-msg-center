@@ -169,6 +169,7 @@ public class DlqAlertService {
      *    再查 send_record，若已为 SUCCESS(1) 抛 409 BizException 防止重复触达；
      * 3. 乐观条件更新 dlq_alert_log：WHERE id=? AND handle_status != 1 -> SET handle_status=1，rows == 0 抛 409 防并发双击重放；
      * 4. 乐观条件重置 send_record：WHERE biz_msg_id=? AND status=2(FAILED) -> SET status=0(INIT), retry_count=0, fail_reason=''；
+     *    若 record 存在但受影响行数为 0（当前非失败终态），抛出 409 BizException 回滚事务；
      *    仅当 rows > 0 且 taskId 非空时调用 sendTaskMapper.decrementFailCountOnReplay(taskId) 回退主任务失败数；
      * 5. 解析原 Topic 与渠道 Tag，调用 messageProducer.sendSync(...) 投递 MQ（放在事务末尾：投递失败则整个事务回滚，状态不丢失）；
      * 6. 重新查询并返回最新 DlqAlertLog。
@@ -222,6 +223,9 @@ public class DlqAlertService {
                 .set(SendRecord::getRetryCount, 0)
                 .set(SendRecord::getFailReason, "");
         int recordRows = sendRecordMapper.update(null, recordWrapper);
+        if (record != null && recordRows == 0) {
+            throw new BizException(409, "对应消息当前非失败终态，无法执行重放: " + bizMsgId);
+        }
         if (recordRows > 0 && payload.getTaskId() != null) {
             sendTaskMapper.decrementFailCountOnReplay(payload.getTaskId());
         }

@@ -279,4 +279,21 @@ class ConsumeIdempotencyTest {
         verify(sendTaskMapper, times(1)).incrementSuccessCount(99L);
         verify(brokenRedis, never()).execute(any(), anyList(), any());
     }
+
+    @Test
+    void testFailedTerminalRecordSkipsDownstreamAndDoesNotPoisonDoneCacheForReplay() throws Exception {
+        String bizMsgId = uniqueBizMsgId("FAILED_TERM");
+        SendRecord failedRecord = new SendRecord();
+        failedRecord.setBizMsgId(bizMsgId);
+        failedRecord.setStatus(RecordStatus.FAILED.getCode());
+        when(sendRecordMapper.selectOne(any())).thenReturn(failedRecord);
+
+        // 迟到的重复 MQ 消息遇到已进死信的 FAILED(2) 记录：绝不可发下游，且绝不可写 done 缓存阻断后续人工重放
+        dispatcher.consume(payloadJson(bizMsgId), "HIGH");
+
+        verify(channelSender, never()).send(any());
+        verify(sendRecordMapper, never()).update(any(), any());
+        assertFalse(guard.isDone(bizMsgId), "FAILED 终态不得写入 done 缓存，否则死信重放会被第 1 层静默跳过");
+        assertFalse(Boolean.TRUE.equals(redisTemplate.hasKey("pulse:msg:lock:" + bizMsgId)));
+    }
 }

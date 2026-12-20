@@ -40,7 +40,7 @@ RUN chown -R pulse:pulse /app
 USER pulse
 
 ENV TZ=Asia/Shanghai
-ENV JAVA_OPTS="-Xms256m -Xmx512m -XX:+UseG1GC -XX:MaxGCPauseMillis=100 -Duser.timezone=Asia/Shanghai"
+ENV JAVA_OPTS="-Xms256m -Xmx512m -XX:+UseG1GC -XX:MaxGCPauseMillis=100 -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/tmp/heapdump.hprof -Duser.timezone=Asia/Shanghai"
 
 EXPOSE 8080
 

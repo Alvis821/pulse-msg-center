@@ -21,7 +21,10 @@ public class MessageBatchSendReq {
     @NotEmpty(message = "receivers 不能为空")
     @Size(max = 500, message = "单次批量发送最多支持 500 个接收人")
     @Schema(description = "接收人列表", example = "[\"13900000001\",\"13900000002\"]")
-    private List<@NotBlank(message = "receiver 不能为空") String> receivers;
+    private List<
+            @NotBlank(message = "receiver 不能为空")
+            @Size(max = 128, message = "receiver 长度不能超过 128")
+            String> receivers;
 
     @Schema(description = "模板占位符公共参数", example = "{\"user\":\"测试用户\",\"detail\":\"满100减20\"}")
     private Map<String, String> params;

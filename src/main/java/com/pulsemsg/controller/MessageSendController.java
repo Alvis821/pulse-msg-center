@@ -86,25 +86,28 @@ public class MessageSendController {
      * 分页条件查询单条发送明细（GET /api/messages/records）。
      *
      * <p>主要处理流程：
-     * 1. 接收可选筛选条件 taskId、status、receiver 与分页参数 pageNum、pageSize；
+     * 1. 接收可选筛选条件 taskId、templateCode、status、receiver 与分页参数 pageNum、pageSize；
      * 2. 调用 messageSendService.pageRecords(...) 并用 Result.ok(...) 返回。
      *
-     * @param taskId   主任务 ID（可选）
-     * @param status   记录状态（可选）
-     * @param receiver 接收人（可选）
-     * @param pageNum  当前页码，默认 1
-     * @param pageSize 每页条数，默认 20
+     * @param taskId       主任务 ID（可选）
+     * @param templateCode 模板编码（可选）
+     * @param status       记录状态（可选）
+     * @param receiver     接收人（可选）
+     * @param pageNum      当前页码，默认 1
+     * @param pageSize     每页条数，默认 20
      * @return 分页明细记录
      */
     @GetMapping("/records")
     @Operation(summary = "分页查询发送明细")
     public Result<Page<SendRecord>> pageRecords(
             @RequestParam(required = false) Long taskId,
+            @RequestParam(required = false) String templateCode,
             @RequestParam(required = false) Integer status,
             @RequestParam(required = false) String receiver,
             @RequestParam(defaultValue = "1") int pageNum,
             @RequestParam(defaultValue = "20") int pageSize) {
-        Page<SendRecord> sendRecordPage = messageSendService.pageRecords(taskId, status, receiver, pageNum, pageSize);
+        Page<SendRecord> sendRecordPage = messageSendService.pageRecords(
+                taskId, templateCode, status, receiver, pageNum, pageSize);
         return Result.ok(sendRecordPage);
     }
 }

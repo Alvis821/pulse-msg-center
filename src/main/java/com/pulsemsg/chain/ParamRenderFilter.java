@@ -58,10 +58,16 @@ public class ParamRenderFilter implements MessageFilter {
             return;
         }
 
-        // 2. 校验接收人非空，并按渠道类型校验手机号/邮箱/Webhook 格式
-        String receiver = context.getReceiver();
-        if (receiver == null || receiver.isBlank()) {
+        // 2. 校验接收人非空并统一去除首尾空白（防止加空格分裂频控 Key），再按渠道校验长度与格式
+        String rawReceiver = context.getReceiver();
+        if (rawReceiver == null || rawReceiver.isBlank()) {
             context.block(400, "接收人不能为空", name());
+            return;
+        }
+        String receiver = rawReceiver.trim();
+        context.setReceiver(receiver);
+        if (receiver.length() > 128) {
+            context.block(400, "接收人长度不能超过 128", name());
             return;
         }
         if (!validateReceiverFormat(template.getChannelType(), receiver)) {

@@ -17,11 +17,15 @@ import org.springframework.beans.BeanUtils;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
+import java.util.Iterator;
 import java.util.Locale;
+import java.util.Set;
 
 @Service
 @RequiredArgsConstructor
 public class TemplateServiceImpl implements TemplateService {
+
+    private static final Set<String> ALLOWED_RATE_LIMIT_FIELDS = Set.of("windowSec", "maxCount", "dailyMax");
 
     private final MsgTemplateMapper msgTemplateMapper;
 
@@ -56,7 +60,7 @@ public class TemplateServiceImpl implements TemplateService {
         MsgTemplate entity = new MsgTemplate();
         BeanUtils.copyProperties(req, entity);
         if (StringUtils.hasText(entity.getTemplateCode())) {
-            entity.setTemplateCode(entity.getTemplateCode().trim().toUpperCase(Locale.ROOT));
+            entity.setTemplateCode(normalizeCode(entity.getTemplateCode()));
         }
         if (entity.getTitleTemplate() == null) {
             entity.setTitleTemplate("");
@@ -127,13 +131,12 @@ public class TemplateServiceImpl implements TemplateService {
      * 根据模板编码更新消息模板，采用局部更新和乐观锁机制。
      *
      * <p>主要处理流程：
-     * 1. 根据 templateCode 查询原模板记录，不存在时抛出 404 异常；
-     * 2. 校验更新请求中的频控规则是否合法；
-     * 3. 构造局部更新条件，仅更新请求中非 null 的字段；
-     * 4. 使用模板主键 id 和原版本号 version 作为更新条件，
-     *    实现基于版本号的乐观锁控制；
-     * 5. 更新成功后将 version 加 1；
-     * 6. 根据 templateCode 重新查询并返回更新后的模板信息。
+     * 1. 将 templateCode 统一去空白转大写后回源 DB 查询原模板记录，不存在时抛出 404 异常；
+     * 2. 校验非空 name / contentTemplate 不得为空白字符串，并校验 rateLimitRule JSON 字段名、非负整数与短窗口配对完整性；
+     * 3. 若请求传入期望 version，校验与库中版本一致（不一致抛 409 冲突）；若未传任何待更新字段，直接幂等返回原记录；
+     * 4. 构造局部更新条件，仅更新请求中非 null 的字段，并使用 id 与 expectedVersion 实现乐观锁控制；
+     * 5. 更新成功后将 version 加 1，并调用 Cache-Aside 失效 L2/L1 多级缓存；
+     * 6. 根据主键重新查询并返回更新后的模板信息。
      *
      * <p>若数据库受影响行数为 0，说明模板可能已被其他线程修改，
      * 或更新条件不再满足，抛出 409 并发修改异常。
@@ -148,20 +151,50 @@ public class TemplateServiceImpl implements TemplateService {
      */
     @Override
     public MsgTemplate updateByCode(String templateCode, TemplateUpdateReq req){
+        String normalizedCode = normalizeCode(templateCode);
+        if (!StringUtils.hasText(normalizedCode)) {
+            throw new BizException(404, "模板不存在: " + templateCode);
+        }
         // 1. 写操作直接回源 DB 查原记录（避免读取到可能短暂陈旧的缓存版本号）
         MsgTemplate old = msgTemplateMapper.selectOne(
                 new LambdaQueryWrapper<MsgTemplate>()
-                        .eq(MsgTemplate::getTemplateCode, templateCode)
+                        .eq(MsgTemplate::getTemplateCode, normalizedCode)
         );
         if (old == null) {
-            throw new BizException(404, "模板不存在: " + templateCode);
+            throw new BizException(404, "模板不存在: " + normalizedCode);
+        }
+        if (req == null) {
+            return old;
+        }
+        if (req.getName() != null && !StringUtils.hasText(req.getName())) {
+            throw new BizException(400, "模板名称不能为空白字符串");
+        }
+        if (req.getContentTemplate() != null && !StringUtils.hasText(req.getContentTemplate())) {
+            throw new BizException(400, "正文模板不能为空白字符串");
         }
         validRateLimitRule(req.getRateLimitRule());
+
+        // 若前端显式传入期望 version，校验多端并发编辑冲突；未传则退化为防服务端同毫秒并发写
+        Integer expectedVersion = req.getVersion() != null ? req.getVersion() : old.getVersion();
+        if (!expectedVersion.equals(old.getVersion())) {
+            throw new BizException(409, "模板版本冲突，当前最新 version=" + old.getVersion() + "，请刷新后重试");
+        }
+
+        boolean hasFieldToUpdate = req.getName() != null
+                || req.getChannelType() != null
+                || req.getPriority() != null
+                || req.getTitleTemplate() != null
+                || req.getContentTemplate() != null
+                || req.getRateLimitRule() != null
+                || req.getStatus() != null;
+        if (!hasFieldToUpdate) {
+            return old;
+        }
 
         // 2. 构造局部更新 + 乐观锁条件（WHERE id = ? AND version = ?）
         LambdaUpdateWrapper<MsgTemplate> wrapper = new LambdaUpdateWrapper<MsgTemplate>()
                 .eq(MsgTemplate::getId, old.getId())
-                .eq(MsgTemplate::getVersion, old.getVersion())
+                .eq(MsgTemplate::getVersion, expectedVersion)
                 .set(req.getName() != null, MsgTemplate::getName, req.getName())
                 .set(req.getChannelType() != null, MsgTemplate::getChannelType, req.getChannelType())
                 .set(req.getPriority() != null, MsgTemplate::getPriority, req.getPriority())
@@ -169,7 +202,7 @@ public class TemplateServiceImpl implements TemplateService {
                 .set(req.getContentTemplate() != null, MsgTemplate::getContentTemplate, req.getContentTemplate())
                 .set(req.getRateLimitRule() != null, MsgTemplate::getRateLimitRule, req.getRateLimitRule())
                 .set(req.getStatus() != null, MsgTemplate::getStatus, req.getStatus())
-                .set(MsgTemplate::getVersion, old.getVersion() + 1);
+                .set(MsgTemplate::getVersion, expectedVersion + 1);
 
         // 3. 受影响行数为 0 说明期间被别的线程改过 version，乐观锁拦截
         int rows = msgTemplateMapper.update(null, wrapper);
@@ -195,51 +228,76 @@ public class TemplateServiceImpl implements TemplateService {
      */
     @Override
     public void deleteByCode(String templateCode){
+        String normalizedCode = normalizeCode(templateCode);
+        if (!StringUtils.hasText(normalizedCode)) {
+            throw new BizException(404, "模板不存在: " + templateCode);
+        }
         // 1. 按业务唯一键单条 SQL 删除（避免先 SELECT 再 DELETE 多一次 DB 往返）
         int rows = msgTemplateMapper.delete(
                 new LambdaQueryWrapper<MsgTemplate>()
-                        .eq(MsgTemplate::getTemplateCode, templateCode)
+                        .eq(MsgTemplate::getTemplateCode, normalizedCode)
         );
         // 2. 受影响行数为 0 说明模板不存在，抛 404 交由全局异常处理
-        if (rows == 0) throw new BizException(404, "模板不存在: " + templateCode);
+        if (rows == 0) throw new BizException(404, "模板不存在: " + normalizedCode);
         // 3. Cache-Aside：先删 DB 再删多级缓存
-        templateCacheService.evict(templateCode);
+        templateCacheService.evict(normalizedCode);
     }
 
     /**
-     * 校验消息模板中的频控规则是否为合法 JSON 格式。
-     *
-     * <p>使用 Jackson ObjectMapper 将频控规则字符串解析为 JSON 树结构，
-     * 通过解析结果判断其 JSON 语法是否合法。
+     * 校验消息模板中的频控规则 JSON 语法及字段类型/取值合法性。
      *
      * <p>处理规则：
      * 1. 当频控规则为 null 时，跳过校验；
-     * 2. 当频控规则为空时，抛出 400 业务异常
-     * 3. 当频控规则为合法 JSON 时，校验通过；
-     * 4. 当 JSON 解析失败时，抛出参数格式错误异常。
-     *
-     * <p>注意：本方法仅校验 JSON 语法格式，
-     * 不负责校验 windowSec、maxCount、dailyMax 等业务字段的合法性。
+     * 2. 当频控规则为空白字符串或非 JSON 对象时，抛出 400 业务异常；
+     * 3. 仅允许 windowSec、maxCount、dailyMax 三个已知字段（防拼写错误导致频控静默失效），且非空字段必须为非负整数；
+     * 4. 若启用短窗口频控，windowSec 与 maxCount 必须同时大于 0。
      *
      * @param rateLimitRule 频控规则 JSON 字符串
-     * @throws BizException JSON 格式非法时抛出 400 业务异常
+     * @throws BizException JSON 格式或频控字段非法时抛出 400 业务异常
      */
     private void validRateLimitRule(String rateLimitRule){
         // 1. 为 null 表示不配置（create）或不修改（updateByCode），直接放行
         if (rateLimitRule == null) return;
         // 2. 拦截 "" 或纯空格：MySQL 的 JSON 列允许 NULL，但写入空串会触发 Invalid JSON text 报 500
-        //    （尤其在 updateByCode 里，req.getRateLimitRule() != null 为 true 会直接把空串拼进 UPDATE）
         if (!StringUtils.hasText(rateLimitRule)) {
             throw new BizException(400, "rateLimitRule 不能为空白字符串，不设置请省略或传 null");
         }
+        JsonNode node;
         try {
-            // 3. 解析为 JsonNode，强制要求必须是 JSON 对象 {...}，拒绝 [1,2]、123、"abc" 等非对象 JSON
-            JsonNode node = objectMapper.readTree(rateLimitRule);
-            if (node == null || !node.isObject()) {
-                throw new BizException(400, "rateLimitRule 必须是合法的 JSON 对象");
-            }
+            // 3. 解析为 JsonNode，强制要求必须是 JSON 对象 {...}
+            node = objectMapper.readTree(rateLimitRule);
         } catch (JsonProcessingException e) {
             throw new BizException(400, "rateLimitRule 不是合法 JSON");
         }
+        if (node == null || !node.isObject()) {
+            throw new BizException(400, "rateLimitRule 必须是合法的 JSON 对象");
+        }
+
+        // 4. 校验字段名、非负整数类型以及短窗口配对完整性，防止坏配置入库后运行期反序列化异常绕过频控
+        Iterator<String> fieldNames = node.fieldNames();
+        while (fieldNames.hasNext()) {
+            String field = fieldNames.next();
+            if (!ALLOWED_RATE_LIMIT_FIELDS.contains(field)) {
+                throw new BizException(400, "rateLimitRule 包含未知字段: " + field);
+            }
+            JsonNode val = node.get(field);
+            if (val != null && !val.isNull()) {
+                if (!val.isIntegralNumber() || !val.canConvertToInt() || val.intValue() < 0) {
+                    throw new BizException(400, "rateLimitRule 字段 " + field + " 必须为非负整数");
+                }
+            }
+        }
+        int windowSec = node.path("windowSec").asInt(0);
+        int maxCount = node.path("maxCount").asInt(0);
+        if ((windowSec > 0) != (maxCount > 0)) {
+            throw new BizException(400, "配置短窗口频控时 windowSec 与 maxCount 必须同时大于 0");
+        }
+    }
+
+    private String normalizeCode(String templateCode) {
+        if (templateCode == null || templateCode.isBlank()) {
+            return "";
+        }
+        return templateCode.trim().toUpperCase(Locale.ROOT);
     }
 }

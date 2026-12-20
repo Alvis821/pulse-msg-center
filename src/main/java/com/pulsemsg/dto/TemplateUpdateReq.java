@@ -38,4 +38,8 @@ public class TemplateUpdateReq {
     @Max(value = 1, message = "status 只能为 0 或 1")
     @Schema(description = "状态：1-启用 0-禁用")
     private Integer status;
+
+    @Min(value = 1, message = "version 最小为 1")
+    @Schema(description = "可选期望版本号（传入时校验多端并发编辑乐观锁冲突）", example = "1")
+    private Integer version;
 }

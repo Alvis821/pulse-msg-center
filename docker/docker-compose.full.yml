@@ -27,6 +27,8 @@ services:
     image: pulse-msg-center:latest
     container_name: pulse-app
     restart: unless-stopped
+    # 留足优雅停机排空预算（大于双隔离池 15s+15s 与 Outbox 池 5s 上限），避免 Docker 默认 10s 直接 SIGKILL
+    stop_grace_period: 40s
     depends_on:
       mysql:
         condition: service_healthy

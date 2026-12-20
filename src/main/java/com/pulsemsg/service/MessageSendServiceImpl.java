@@ -29,6 +29,7 @@ import org.springframework.util.StringUtils;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
@@ -72,12 +73,13 @@ public class MessageSendServiceImpl implements MessageSendService {
      */
     @Override
     public MessageSendResp sendSingle(MessageSendReq req) {
-        // 1. 走 Caffeine L1 + Redis L2 多级缓存查模板（不存在自动抛 404）
+        // 1. 走 Caffeine L1 + Redis L2 多级缓存查模板（不存在自动抛 404），并归一化接收人去除首尾空白
         MsgTemplate template = templateCacheService.getByCode(req.getTemplateCode());
+        String receiver = normalizeReceiver(req.getReceiver());
 
         // V2 异步模式：过责任链 -> Outbox 单事务落三表 -> afterCommit 异步投递 MQ，主接口毫秒级返回
         if (asyncEnabled) {
-            return acceptAsyncV2(template, List.of(req.getReceiver()), req.getParams(), req.getBizMsgId(), req.getCreatedBy());
+            return acceptAsyncV2(template, List.of(receiver), req.getParams(), req.getBizMsgId(), req.getCreatedBy());
         }
 
         // 2. 创建并插入批次主任务 send_task（status=1 执行中）
@@ -98,7 +100,7 @@ public class MessageSendServiceImpl implements MessageSendService {
         String rateLimitMember = System.currentTimeMillis() + ":" + UUID.randomUUID();
         FilterContext ctx = FilterContext.builder()
                 .template(template)
-                .receiver(req.getReceiver())
+                .receiver(receiver)
                 .params(req.getParams())
                 .rateLimitMember(rateLimitMember)
                 .build();
@@ -114,7 +116,7 @@ public class MessageSendServiceImpl implements MessageSendService {
         record.setTaskId(task.getId());
         record.setTemplateCode(template.getTemplateCode());
         record.setChannelType(template.getChannelType());
-        record.setReceiver(req.getReceiver());
+        record.setReceiver(receiver);
         record.setRenderedTitle(ctx.getRenderedTitle() != null ? ctx.getRenderedTitle() : "");
         record.setRenderedContent(ctx.getRenderedContent() != null ? ctx.getRenderedContent() : "");
         record.setRetryCount(0);
@@ -137,7 +139,7 @@ public class MessageSendServiceImpl implements MessageSendService {
                 sendRecordMapper.insert(record);
             } catch (RuntimeException e) {
                 if (ctx.isRateLimitAcquired()) {
-                    redisLuaRateLimiter.releaseUserQuota(template.getTemplateCode(), req.getReceiver(), ctx.getRateLimitMember());
+                    redisLuaRateLimiter.releaseUserQuota(template.getTemplateCode(), receiver, ctx.getRateLimitMember());
                 }
                 throw e;
             }
@@ -219,7 +221,8 @@ public class MessageSendServiceImpl implements MessageSendService {
         List<MessageSendResp.RecordResult> results = new ArrayList<>(totalCount);
 
         // 2. 循环遍历每个 receiver（单条拦截或下游失败均不中断整批）
-        for (String receiver : receivers) {
+        for (String rawReceiver : receivers) {
+            String receiver = normalizeReceiver(rawReceiver);
             SendRecord record = new SendRecord();
             record.setBizMsgId("MSG-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16));
             record.setTaskId(task.getId());
@@ -334,29 +337,52 @@ public class MessageSendServiceImpl implements MessageSendService {
      *
      * <p>主要处理流程：
      * 1. 防御性限制分页参数：safePageNum >= 1，safePageSize 限制在 1~100；
-     * 2. 动态拼装可选条件 taskId、status、receiver，并按 id 倒序排序；
-     * 3. 注意索引匹配：传 taskId(+status) 命中 idx_task_status，传 receiver 命中 idx_receiver_created；
+     * 2. 归一化 templateCode（去空白转大写）与 receiver（去首尾空白），动态拼装可选条件；
+     * 3. 按联合索引最左前缀与排序列对齐 ORDER BY，避免无谓的 Using filesort：
+     *    a. 按 receiver 或 templateCode(+status) 检索时，按 created_at DESC, id DESC 排序，
+     *       直接命中 idx_receiver_created / idx_tpl_status_created 走 Backward index scan；
+     *    b. 按 taskId(+status) 或全表检索时，按 id DESC 排序，命中 idx_task_status / PRIMARY；
      * 4. 调用 sendRecordMapper.selectPage 返回分页对象。
      *
-     * @param taskId   可选主任务 ID
-     * @param status   可选记录状态
-     * @param receiver 可选接收人
-     * @param pageNum  当前页码
-     * @param pageSize 每页条数
+     * @param taskId       可选主任务 ID
+     * @param templateCode 可选模板编码
+     * @param status       可选记录状态
+     * @param receiver     可选接收人
+     * @param pageNum      当前页码
+     * @param pageSize     每页条数
      * @return 分页明细结果
      */
     @Override
-    public Page<SendRecord> pageRecords(Long taskId, Integer status, String receiver, int pageNum, int pageSize) {
+    public Page<SendRecord> pageRecords(Long taskId,
+                                        String templateCode,
+                                        Integer status,
+                                        String receiver,
+                                        int pageNum,
+                                        int pageSize) {
         // 1. 裁剪页码与页大小上限（最大 100，防恶意超大分页打爆内存）
         int safePageNum = Math.max(pageNum, 1);
         int safePageSize = Math.min(Math.max(pageSize, 1), 100);
 
-        // 2. 动态拼装筛选条件并按主键倒序分页查询
+        String normalizedTpl = StringUtils.hasText(templateCode)
+                ? templateCode.trim().toUpperCase(Locale.ROOT)
+                : null;
+        String normalizedReceiver = StringUtils.hasText(receiver) ? receiver.trim() : null;
+
+        // 2. 动态拼装筛选条件，并对齐对应二级索引的排序列以消除 Using filesort
         LambdaQueryWrapper<SendRecord> wrapper = Wrappers.<SendRecord>lambdaQuery()
                 .eq(taskId != null, SendRecord::getTaskId, taskId)
+                .eq(normalizedTpl != null, SendRecord::getTemplateCode, normalizedTpl)
                 .eq(status != null, SendRecord::getStatus, status)
-                .eq(StringUtils.hasText(receiver), SendRecord::getReceiver, receiver)
-                .orderByDesc(SendRecord::getId);
+                .eq(normalizedReceiver != null, SendRecord::getReceiver, normalizedReceiver);
+
+        boolean sortByCreatedAt = taskId == null
+                && (normalizedReceiver != null || (normalizedTpl != null && status != null));
+        if (sortByCreatedAt) {
+            wrapper.orderByDesc(SendRecord::getCreatedAt).orderByDesc(SendRecord::getId);
+        } else {
+            wrapper.orderByDesc(SendRecord::getId);
+        }
+
         Page<SendRecord> page = new Page<>(safePageNum, safePageSize);
         sendRecordMapper.selectPage(page, wrapper);
         return page;
@@ -435,7 +461,7 @@ public class MessageSendServiceImpl implements MessageSendService {
 
         // 1. 逐条过前置责任链安检，按拦截/放行分流组装明细记录（记录已扣减的 Redis 频控 member 以便事务回滚补偿）
         for (int i = 0; i < totalCount; i++) {
-            String receiver = receivers.get(i);
+            String receiver = normalizeReceiver(receivers.get(i));
             String rateLimitMember = System.currentTimeMillis() + ":" + UUID.randomUUID();
             FilterContext ctx = FilterContext.builder()
                     .template(template)
@@ -528,6 +554,10 @@ public class MessageSendServiceImpl implements MessageSendService {
         for (String[] pair : acquiredQuotas) {
             redisLuaRateLimiter.releaseUserQuota(templateCode, pair[0], pair[1]);
         }
+    }
+
+    private String normalizeReceiver(String receiver) {
+        return receiver == null ? "" : receiver.trim();
     }
 
     private String truncateReason(String reason) {
